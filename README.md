@@ -2,6 +2,10 @@
 
 一个独立前后端分离的 [`cloudflare_temp_email`](https://github.com/dreamhunter2333/cloudflare_temp_email) 现代化三栏式 Web 客户端，融合 [**Miuix**](https://github.com/compose-miuix-ui/miuix) 视觉风格与 **MiSans** 界面字体，支持一键部署至 **Vercel**（推荐同源反代零跨域）或 **Cloudflare Pages / Workers**。
 
+<img width="1273" height="611" alt="image" src="https://github.com/user-attachments/assets/9adf7a28-9458-4f4f-978c-83ed9eafa22b" />
+
+<img width="1269" height="617" alt="image" src="https://github.com/user-attachments/assets/b18e59bd-8586-4f96-a4c8-54811b57bb62" />
+
 ## 核心特性
 
 - **现代三栏式邮箱工作台**
