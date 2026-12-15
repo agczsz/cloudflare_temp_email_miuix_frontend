@@ -1,6 +1,6 @@
 # cloudflare_temp_email_miuix_frontend
 
-一个独立前后端分离的 [`cloudflare_temp_email`](https://github.com/dreamhunter2333/cloudflare_temp_email) 现代化三栏式 Web 客户端，融合 **Miuix** 视觉风格与 **MiSans** 界面字体，支持一键部署至 **Vercel**（推荐同源反代零跨域）或 **Cloudflare Pages / Workers**。
+一个独立前后端分离的 [`cloudflare_temp_email`](https://github.com/dreamhunter2333/cloudflare_temp_email) 现代化三栏式 Web 客户端，融合 [**Miuix**](https://github.com/compose-miuix-ui/miuix) 视觉风格与 **MiSans** 界面字体，支持一键部署至 **Vercel**（推荐同源反代零跨域）或 **Cloudflare Pages / Workers**。
 
 ## 核心特性
 
@@ -86,7 +86,7 @@ vercel --prod
 ## 致谢
 
 - 后端项目：[dreamhunter2333/cloudflare_temp_email](https://github.com/dreamhunter2333/cloudflare_temp_email)
-- 设计灵感：Miuix / HyperOS 视觉语言
+- 设计灵感：[compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix)（Miuix / HyperOS 视觉语言）
 
 ## License
 

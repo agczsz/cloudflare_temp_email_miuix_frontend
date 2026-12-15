@@ -621,10 +621,11 @@ export function AdminConsoleView({
                       <span
                         className="miuix-badge miuix-badge-primary"
                         style={{
+                          display: 'inline-block',
                           padding: '1px 7px',
                           fontSize: 11.5,
                           fontWeight: 500,
-                          maxWidth: 145,
+                          maxWidth: 196,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -743,10 +744,11 @@ export function AdminConsoleView({
                         <span
                           className="miuix-badge miuix-badge-primary"
                           style={{
+                            display: 'inline-block',
                             padding: '1px 7px',
                             fontSize: 11.5,
                             fontWeight: 500,
-                            maxWidth: 145,
+                            maxWidth: 196,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',

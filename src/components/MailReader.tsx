@@ -302,13 +302,14 @@ export function MailReader({
             style={{
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              padding: '8px 14px',
+              justifyContent: 'flex-start',
+              flexWrap: 'wrap',
+              gap: 14,
+              padding: '9px 14px',
               borderRadius: 10,
               background: 'var(--miuix-success-soft)',
               color: 'var(--miuix-success)',
-              fontSize: 13,
+              fontSize: 13.5,
               fontWeight: 600,
             }}
           >
@@ -319,12 +320,12 @@ export function MailReader({
             <button
               type="button"
               className="miuix-btn miuix-btn-sm miuix-btn-outline"
-              style={{ color: 'var(--miuix-success)', borderColor: 'currentColor' }}
+              style={{ color: 'var(--miuix-success)', borderColor: 'currentColor', height: 32 }}
               onClick={() => copyCode(mail.aiExtract!.result!)}
             >
-              <code className="miuix-mono" style={{ fontSize: 13.5, letterSpacing: '0.06em' }}>
+              <span className="miuix-tabular" style={{ fontSize: 14, fontWeight: 700, letterSpacing: '0.06em' }}>
                 {mail.aiExtract.result}
-              </code>
+              </span>
               <Copy size={13} />
             </button>
           </div>

@@ -115,12 +115,12 @@ body,
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Unified MiSans typography for chrome (left rail, list header, reader header) & sub-views */
+/* Unified MiSans typography for chrome (left rail, list header, toolbar/dock) & sub-views;
+   reader-header and mail body use crisp native system / original email fonts */
 .mail-sidebar,
 .mail-list-search-bar,
 .mail-list-subheader,
 .reader-toolbar,
-.reader-header,
 .reader-footer-bar,
 .stage-scroll,
 .miuix-dialog-surface,
