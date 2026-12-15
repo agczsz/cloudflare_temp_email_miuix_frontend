@@ -133,7 +133,7 @@ export function MailReader({
   const renderedHtml = sanitizeEmailHtml(showTranslated && translated ? translated : mail.html);
   const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><style>
     html { zoom: ${zoom}%; }
-    body { margin: 18px 22px; line-height: 1.65; color: #1f2937; word-break: break-word; overflow-wrap: anywhere; }
+    body { margin: 18px 22px; line-height: 1.65; color: #111827; word-break: break-word; overflow-wrap: anywhere; }
     img { max-width: 100%; height: auto; }
     pre { overflow-x: auto; background: #f3f4f6; padding: 12px; border-radius: 8px; }
     a { color: #2563eb; }
@@ -404,9 +404,10 @@ export function MailReader({
               whiteSpace: 'pre-wrap',
               wordBreak: 'break-word',
               fontFamily: 'inherit',
-              fontSize: 14.5,
-              lineHeight: 1.7,
-              color: 'var(--miuix-on-surface-secondary)',
+              fontSize: 15,
+              lineHeight: 1.72,
+              color: 'var(--miuix-on-surface)',
+              WebkitFontSmoothing: 'auto',
             }}
           >
             {showTranslated && translated ? translated : mail.text || mail.raw}
