@@ -29,6 +29,77 @@ function splitMessageIds(value: string): string[] {
   return value.trim().split(/\s+/).filter(Boolean);
 }
 
+function toUint8Array(
+  content: ArrayBuffer | Uint8Array | string | undefined,
+  encoding?: 'base64' | 'utf8',
+): Uint8Array<ArrayBuffer> {
+  if (content instanceof Uint8Array) {
+    const copy = new Uint8Array(new ArrayBuffer(content.byteLength));
+    copy.set(content);
+    return copy;
+  }
+  if (content instanceof ArrayBuffer) {
+    const copy = new Uint8Array(new ArrayBuffer(content.byteLength));
+    copy.set(new Uint8Array(content));
+    return copy;
+  }
+  if (ArrayBuffer.isView(content)) {
+    const view = content as ArrayBufferView;
+    const copy = new Uint8Array(new ArrayBuffer(view.byteLength));
+    copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+    return copy;
+  }
+  if (typeof content === 'string') {
+    if (encoding === 'base64') {
+      const bin = atob(content.replace(/\s+/g, ''));
+      const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+    const encoded = new TextEncoder().encode(content);
+    const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+    copy.set(encoded);
+    return copy;
+  }
+  return new Uint8Array(new ArrayBuffer(0));
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(''));
+}
+
+function inferMimeType(mimeType?: string, filename?: string | null): string {
+  const clean = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (clean && clean !== 'application/octet-stream') return clean;
+  const ext = (filename || '').split('.').pop()?.toLowerCase();
+  switch (ext) {
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'gif':
+      return 'image/gif';
+    case 'webp':
+      return 'image/webp';
+    case 'svg':
+      return 'image/svg+xml';
+    case 'bmp':
+      return 'image/bmp';
+    case 'ico':
+      return 'image/x-icon';
+    case 'avif':
+      return 'image/avif';
+    default:
+      return clean || 'application/octet-stream';
+  }
+}
+
 export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
   const raw = row.raw || '';
   let aiExtract: ParsedMail['aiExtract'];
@@ -55,24 +126,61 @@ export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
       : fromAddr;
 
     let html = parsed.html || '';
+    const cidMap = new Map<string, string>();
     const attachments = (parsed.attachments || []).map((att, idx) => {
-      const contentBytes = att.content instanceof Uint8Array
-        ? new Uint8Array(att.content)
-        : new TextEncoder().encode(String(att.content ?? ''));
-      const blob = new Blob([contentBytes], { type: att.mimeType || 'application/octet-stream' });
+      const contentBytes = toUint8Array(att.content, att.encoding);
+      const resolvedMime = inferMimeType(att.mimeType, att.filename);
+      const blob = new Blob([contentBytes], { type: resolvedMime });
       const url = URL.createObjectURL(blob);
-      if (att.contentId && html) {
-        const cleanCid = att.contentId.replace(/^<|>$/g, '');
-        html = html.replaceAll(`cid:${cleanCid}`, url);
+
+      // Build inline data: URI map so cid: images render reliably inside sandboxed iframe srcDoc
+      if (att.contentId || att.disposition === 'inline' || att.related) {
+        const dataUrl = `data:${resolvedMime};base64,${bytesToBase64(contentBytes)}`;
+        if (att.contentId) {
+          const cleanCid = att.contentId.replace(/^<|>$/g, '').trim();
+          if (cleanCid) {
+            cidMap.set(cleanCid.toLowerCase(), dataUrl);
+            try {
+              cidMap.set(decodeURIComponent(cleanCid).toLowerCase(), dataUrl);
+            } catch {
+              /* ignore invalid URI encoding */
+            }
+          }
+        }
+        if (att.filename) {
+          const fname = att.filename.trim().toLowerCase();
+          if (fname && !cidMap.has(fname)) {
+            cidMap.set(fname, dataUrl);
+          }
+        }
       }
+
       return {
         id: att.contentId || `${row.id}-${idx}`,
         filename: att.filename || `attachment-${idx + 1}`,
-        mimeType: att.mimeType || 'application/octet-stream',
+        mimeType: resolvedMime,
         size: contentBytes.byteLength,
         url,
       };
     });
+
+    if (html && cidMap.size > 0) {
+      html = html.replace(
+        /cid:\s*(?:<([^<>]+)>|((?:(?!&(?:quot|apos|#39|#34);)[^\s"'`<>()\\])+))/gi,
+        (match, bracketed, bare) => {
+        const rawCid = String(bracketed || bare || '').trim();
+        if (!rawCid) return match;
+        const lower = rawCid.toLowerCase();
+        if (cidMap.has(lower)) return cidMap.get(lower)!;
+        try {
+          const decoded = decodeURIComponent(rawCid).toLowerCase();
+          if (cidMap.has(decoded)) return cidMap.get(decoded)!;
+        } catch {
+          /* ignore */
+        }
+        return match;
+      });
+    }
 
     return {
       id: row.id,
@@ -116,6 +224,7 @@ export function sanitizeEmailHtml(html: string): string {
   return DOMPurify.sanitize(html, {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick'],
+    ADD_DATA_URI_TAGS: ['img', 'source'],
   });
 }
 
