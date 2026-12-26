@@ -690,8 +690,24 @@ body,
   font-family: inherit;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, transform 0.12s ease;
   text-decoration: none;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Do not let the browser's native button focus treatment become a large dark pill.
+   Keep a visible, theme-aware indicator for keyboard navigation instead. */
+.miuix-btn:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.miuix-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--miuix-primary) 62%, transparent);
+  outline-offset: 2px;
 }
 
 .miuix-btn:active:not(:disabled) {
