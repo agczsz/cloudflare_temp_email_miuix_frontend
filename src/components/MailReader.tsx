@@ -1,9 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronUp,
+  CloudUpload,
   Copy,
   Download,
+  ExternalLink,
   Forward,
+  Image as ImageIcon,
+  Info,
   Languages,
   Mail,
   MailOpen,
@@ -20,8 +26,52 @@ import {
 } from 'lucide-react';
 import type { ApiClientConfig } from '../lib/api';
 import { tempMailApi } from '../lib/api';
-import { formatBytes, sanitizeEmailHtml } from '../lib/mail';
-import type { Lang, ParsedMail } from '../lib/types';
+import {
+  buildSafeEmailIframeDoc,
+  downloadBlob,
+  formatBytes,
+  htmlToReadableText,
+  previewBlobInNewTab,
+  splitLinkifiedText,
+} from '../lib/mail';
+import type { Lang, ParsedAttachment, ParsedMail } from '../lib/types';
+import { MiuixDialog } from './MiuixUI';
+
+function renderLinkifiedText(text: string): React.ReactNode {
+  return splitLinkifiedText(text).map((seg, idx) =>
+    seg.href ? (
+      <a
+        key={idx}
+        href={seg.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        style={{ color: 'var(--miuix-primary)', textDecoration: 'underline', wordBreak: 'break-all' }}
+      >
+        {seg.text}
+      </a>
+    ) : (
+      seg.text
+    ),
+  );
+}
+
+// Strict allowlist: never preview script-capable MIME types (e.g. image/svg+xml, text/html, text/xml) on app origin
+const SAFE_PREVIEW_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+  'image/x-icon',
+  'application/pdf',
+  'text/plain',
+]);
+
+function canPreviewAttachment(att: ParsedAttachment): boolean {
+  const mime = (att.mimeType || '').split(';')[0].trim().toLowerCase();
+  return SAFE_PREVIEW_MIMES.has(mime);
+}
 
 function senderInitial(source: string): string {
   const clean = source.replace(/^["'\s]+/, '');
@@ -41,7 +91,14 @@ export function MailReader({
   enableDelete,
   enableReadStatus,
   enableAi,
+  enableS3 = false,
+  autoLoadRemoteImages = true,
   showReplyActions = true,
+  hasPrevMail = false,
+  hasNextMail = false,
+  onPrevMail,
+  onNextMail,
+  onSaveToS3,
   onClose,
   onReply,
   onForward,
@@ -55,7 +112,14 @@ export function MailReader({
   enableDelete: boolean;
   enableReadStatus: boolean;
   enableAi: boolean;
+  enableS3?: boolean;
+  autoLoadRemoteImages?: boolean;
   showReplyActions?: boolean;
+  hasPrevMail?: boolean;
+  hasNextMail?: boolean;
+  onPrevMail?: () => void;
+  onNextMail?: () => void;
+  onSaveToS3?: (mail: ParsedMail, att: ParsedAttachment) => Promise<void>;
   onClose: () => void;
   onReply?: (mail: ParsedMail) => void;
   onForward?: (mail: ParsedMail) => void;
@@ -68,76 +132,167 @@ export function MailReader({
   const [fullscreen, setFullscreen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [summary, setSummary] = useState('');
-  const [translated, setTranslated] = useState('');
+  const [translated, setTranslated] = useState<{ content: string; format: 'html' | 'text'; subject?: string } | null>(null);
   const [showTranslated, setShowTranslated] = useState(false);
+  const [allowRemoteImagesForMail, setAllowRemoteImagesForMail] = useState(false);
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [savingS3Id, setSavingS3Id] = useState<string | null>(null);
+  const activeMailIdRef = useRef(mail.id);
+  const aiReqGenRef = useRef(0);
+  const downloadTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
+    activeMailIdRef.current = mail.id;
+    aiReqGenRef.current += 1;
+    setAiBusy(false);
     setViewMode(mail.html ? 'html' : 'text');
     setZoom(100);
     setSummary('');
-    setTranslated('');
+    setTranslated(null);
     setShowTranslated(false);
+    setAllowRemoteImagesForMail(false);
+    setAttachmentsOpen(false);
+    setDetailsOpen(false);
+    setSavingS3Id(null);
+    downloadTimersRef.current.forEach((id) => window.clearTimeout(id));
+    downloadTimersRef.current = [];
   }, [mail.id, mail.html]);
+
+  useEffect(() => {
+    return () => {
+      downloadTimersRef.current.forEach((id) => window.clearTimeout(id));
+      downloadTimersRef.current = [];
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!fullscreen || attachmentsOpen || detailsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreen, attachmentsOpen, detailsOpen]);
 
   const { name: senderName, addr: senderAddr } = splitSender(mail.source);
 
   const downloadEml = () => {
     const blob = new Blob([mail.raw], { type: 'message/rfc822' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(mail.subject || 'mail').replace(/[\\/:*?"<>|]/g, '_').slice(0, 48)}.eml`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(
+      blob,
+      `${(mail.subject || 'mail').replace(/[\\/:*?"<>|]/g, '_').slice(0, 48)}.eml`,
+    );
   };
 
   const handleSummarize = async () => {
     if (aiBusy) return;
+    const reqMailId = mail.id;
+    const reqGen = ++aiReqGenRef.current;
+    const textContent = (mail.text || '').trim() || (mail.html ? htmlToReadableText(mail.html) : '');
     setAiBusy(true);
     try {
-      const res = await tempMailApi.summarizeMail(apiCfg, mail.id, lang);
+      const res = await tempMailApi.summarizeMail(apiCfg, mail.id, {
+        subject: mail.subject || '',
+        text: textContent,
+      });
+      if (activeMailIdRef.current !== reqMailId || aiReqGenRef.current !== reqGen) return;
       setSummary(res.summary || res.text || res.result || '');
     } catch (e: unknown) {
+      if (activeMailIdRef.current !== reqMailId || aiReqGenRef.current !== reqGen) return;
       onToast(e instanceof Error ? e.message : 'AI summary failed');
     } finally {
-      setAiBusy(false);
+      if (activeMailIdRef.current === reqMailId && aiReqGenRef.current === reqGen) setAiBusy(false);
     }
   };
 
   const handleTranslate = async () => {
     if (aiBusy) return;
-    if (translated) {
+    const useHtml = viewMode === 'html' && Boolean(mail.html);
+    const activeFormat: 'html' | 'text' = useHtml ? 'html' : 'text';
+    if (translated && translated.format === activeFormat) {
       setShowTranslated((v) => !v);
       return;
     }
+    const reqMailId = mail.id;
+    const reqGen = ++aiReqGenRef.current;
+    const targetLanguage = lang === 'zh' ? 'zh' : 'en';
+    const textContent = (mail.text || '').trim() || (mail.html ? htmlToReadableText(mail.html) : '');
     setAiBusy(true);
     try {
-      const res = await tempMailApi.translateMail(apiCfg, mail.id, lang === 'zh' ? 'zh-CN' : 'en');
-      const out = res.html || res.translation || res.text || res.result || '';
+      const res = await tempMailApi.translateMail(apiCfg, mail.id, {
+        subject: mail.subject || '',
+        targetLanguage,
+        ...(useHtml ? { html: mail.html } : { text: textContent }),
+      });
+      if (activeMailIdRef.current !== reqMailId || aiReqGenRef.current !== reqGen) return;
+      const out = useHtml
+        ? (res.html || res.translation || res.text || res.result || '')
+        : (res.text || res.translation || res.result || res.html || '');
       if (out) {
-        setTranslated(out);
+        const resFormat: 'html' | 'text' = useHtml
+          ? (res.html ? 'html' : 'text')
+          : (res.text || res.translation || res.result ? 'text' : 'html');
+        setTranslated({
+          content: out,
+          format: resFormat,
+          subject: typeof res.subject === 'string' && res.subject.trim() ? res.subject : undefined,
+        });
+        if (resFormat !== viewMode) setViewMode(resFormat);
         setShowTranslated(true);
       }
     } catch (e: unknown) {
+      if (activeMailIdRef.current !== reqMailId || aiReqGenRef.current !== reqGen) return;
       onToast(e instanceof Error ? e.message : 'AI translate failed');
     } finally {
-      setAiBusy(false);
+      if (activeMailIdRef.current === reqMailId && aiReqGenRef.current === reqGen) setAiBusy(false);
     }
   };
 
   const copyCode = async (code: string) => {
-    await navigator.clipboard.writeText(code);
-    onToast(lang === 'zh' ? `已复制验证码: ${code}` : `Copied code: ${code}`);
+    try {
+      await navigator.clipboard.writeText(code);
+      onToast(lang === 'zh' ? `已复制验证码: ${code}` : `Copied code: ${code}`);
+    } catch {
+      onToast(lang === 'zh' ? '复制失败，请手动复制' : 'Copy failed');
+    }
   };
 
-  const renderedHtml = sanitizeEmailHtml(showTranslated && translated ? translated : mail.html);
-  const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><style>
-    html { zoom: ${zoom}%; }
-    body { margin: 18px 22px; line-height: 1.65; color: #111827; word-break: break-word; overflow-wrap: anywhere; }
-    img { max-width: 100%; height: auto; }
-    pre { overflow-x: auto; background: #f3f4f6; padding: 12px; border-radius: 8px; }
-    a { color: #2563eb; }
-  </style></head><body>${renderedHtml}</body></html>`;
+  const activeTranslated = translated && translated.format === viewMode && showTranslated ? translated : null;
+  const effectiveAllowRemoteImages = autoLoadRemoteImages || allowRemoteImagesForMail;
+  const htmlSource = activeTranslated?.format === 'html' ? activeTranslated.content : mail.html;
+  const { iframeDoc, blockedRemoteCount } = useMemo(
+    () =>
+      buildSafeEmailIframeDoc(htmlSource, zoom, {
+        blockRemoteImages: !effectiveAllowRemoteImages,
+      }),
+    [htmlSource, zoom, effectiveAllowRemoteImages],
+  );
+
+  const downloadableAttachments = useMemo(() => {
+    const nonInline = mail.attachments.filter((a) => !a.isInline);
+    return nonInline.length > 0 ? nonInline : mail.attachments;
+  }, [mail.attachments]);
+
+  const handleSaveS3 = async (att: ParsedAttachment) => {
+    if (!onSaveToS3 || savingS3Id) return;
+    const reqMailId = mail.id;
+    setSavingS3Id(att.id);
+    try {
+      await onSaveToS3(mail, att);
+    } finally {
+      if (activeMailIdRef.current === reqMailId) {
+        setSavingS3Id(null);
+      }
+    }
+  };
+
+  const handleDownloadAll = () => {
+    downloadTimersRef.current.forEach((id) => window.clearTimeout(id));
+    downloadTimersRef.current = downloadableAttachments.map((att, idx) =>
+      window.setTimeout(() => downloadBlob(att.blob, att.filename), idx * 180),
+    );
+  };
 
   const containerStyle: React.CSSProperties = fullscreen
     ? {
@@ -182,6 +337,52 @@ export function MailReader({
         >
           <Download size={16} />
         </button>
+
+        {mail.attachments.length > 0 && (
+          <button
+            type="button"
+            className="miuix-btn miuix-btn-tinted miuix-btn-sm"
+            style={{ height: 32, padding: '0 10px', gap: 5 }}
+            onClick={() => setAttachmentsOpen(true)}
+            title={lang === 'zh' ? '查看与下载附件' : 'View & Download Attachments'}
+          >
+            <Paperclip size={14} />
+            <span>{lang === 'zh' ? '附件' : 'Files'}</span>
+            <span className="miuix-tabular" style={{ fontWeight: 700 }}>{mail.attachments.length}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="miuix-btn miuix-btn-ghost miuix-btn-icon"
+          onClick={() => setDetailsOpen(true)}
+          title={lang === 'zh' ? '邮件详情' : 'Mail Details'}
+        >
+          <Info size={16} />
+        </button>
+
+        {(onPrevMail || onNextMail) && (
+          <>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-ghost miuix-btn-icon"
+              disabled={!hasPrevMail}
+              onClick={onPrevMail}
+              title={lang === 'zh' ? '上一封' : 'Previous Mail'}
+            >
+              <ChevronUp size={16} />
+            </button>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-ghost miuix-btn-icon"
+              disabled={!hasNextMail}
+              onClick={onNextMail}
+              title={lang === 'zh' ? '下一封' : 'Next Mail'}
+            >
+              <ChevronDown size={16} />
+            </button>
+          </>
+        )}
 
         {enableDelete && onDelete && (
           <button
@@ -283,15 +484,19 @@ export function MailReader({
                 }
                 onClick={async () => {
                   const val = String(mail.id);
-                  await navigator.clipboard.writeText(val);
-                  onToast(lang === 'zh' ? `已复制邮件ID: ${val}` : `Copied Mail ID: ${val}`);
+                  try {
+                    await navigator.clipboard.writeText(val);
+                    onToast(lang === 'zh' ? `已复制邮件ID: ${val}` : `Copied Mail ID: ${val}`);
+                  } catch {
+                    onToast(lang === 'zh' ? '复制失败，请手动复制' : 'Copy failed');
+                  }
                 }}
               >
                 {lang === 'zh' ? `邮件ID: ${mail.id}` : `Mail ID: ${mail.id}`}
               </button>
             </div>
             <h1 style={{ fontSize: 20, fontWeight: 700, marginTop: 5, lineHeight: 1.35 }}>
-              {mail.subject}
+              {activeTranslated?.subject || mail.subject}
             </h1>
           </div>
         </div>
@@ -372,19 +577,66 @@ export function MailReader({
           </div>
         )}
 
+        {!effectiveAllowRemoteImages && blockedRemoteCount > 0 && viewMode === 'html' && mail.html && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 10,
+              padding: '8px 12px',
+              borderRadius: 10,
+              background: 'var(--miuix-warning-soft)',
+              color: 'var(--miuix-warning)',
+              fontSize: 13,
+              fontWeight: 500,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <ImageIcon size={15} />
+              {lang === 'zh'
+                ? `已为隐私保护拦截 ${blockedRemoteCount} 处外部图片/资源`
+                : `Blocked ${blockedRemoteCount} remote image(s) for privacy`}
+            </span>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-outline miuix-btn-sm"
+              style={{ height: 30, color: 'var(--miuix-warning)', borderColor: 'currentColor' }}
+              onClick={() => setAllowRemoteImagesForMail(true)}
+            >
+              {lang === 'zh' ? '加载外部图片' : 'Load Remote Images'}
+            </button>
+          </div>
+        )}
+
         {mail.attachments.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {mail.attachments.map((att) => (
-              <a
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            {downloadableAttachments.slice(0, 4).map((att) => (
+              <button
                 key={att.id}
-                href={att.url}
-                download={att.filename}
+                type="button"
                 className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                title={lang === 'zh' ? `点击下载 ${att.filename}` : `Download ${att.filename}`}
+                onClick={() => downloadBlob(att.blob, att.filename)}
+              >
+                <Download size={13} />
+                <span style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {att.filename}
+                </span>
+                <span style={{ opacity: 0.72 }}>({formatBytes(att.size)})</span>
+              </button>
+            ))}
+            {(mail.attachments.length > downloadableAttachments.length || downloadableAttachments.length > 4 || enableS3) && (
+              <button
+                type="button"
+                className="miuix-btn miuix-btn-tinted miuix-btn-sm"
+                onClick={() => setAttachmentsOpen(true)}
               >
                 <Paperclip size={13} />
-                {att.filename} ({formatBytes(att.size)})
-              </a>
-            ))}
+                {lang === 'zh' ? `全部附件 (${mail.attachments.length})` : `All Attachments (${mail.attachments.length})`}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -410,10 +662,152 @@ export function MailReader({
               WebkitFontSmoothing: 'auto',
             }}
           >
-            {showTranslated && translated ? translated : mail.text || mail.raw}
+            {renderLinkifiedText(
+              activeTranslated?.format === 'text' ? activeTranslated.content : mail.text || mail.raw,
+            )}
           </pre>
         )}
       </div>
+
+      {/* Attachments Modal */}
+      <MiuixDialog
+        open={attachmentsOpen}
+        title={lang === 'zh' ? `邮件附件 (${mail.attachments.length})` : `Attachments (${mail.attachments.length})`}
+        subtitle={mail.subject}
+        maxWidth={560}
+        onClose={() => setAttachmentsOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {mail.attachments.map((att) => (
+            <div
+              key={att.id}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 12,
+                background: 'var(--miuix-surface)',
+                border: '1px solid var(--miuix-border)',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 600, fontSize: 14, wordBreak: 'break-all' }}>{att.filename}</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                  <span className="miuix-badge miuix-badge-neutral miuix-tabular" style={{ fontSize: 11.5 }}>
+                    {formatBytes(att.size)}
+                  </span>
+                  <span className="miuix-badge miuix-badge-neutral" style={{ fontSize: 11.5 }}>
+                    {att.mimeType}
+                  </span>
+                  {att.isInline && (
+                    <span className="miuix-badge miuix-badge-primary" style={{ fontSize: 11.5 }}>
+                      {lang === 'zh' ? '内嵌资源' : 'Inline'}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                {canPreviewAttachment(att) && (
+                  <button
+                    type="button"
+                    className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                    onClick={() => previewBlobInNewTab(att.blob)}
+                    title={lang === 'zh' ? '新标签页预览' : 'Preview in new tab'}
+                  >
+                    <ExternalLink size={13} />
+                    {lang === 'zh' ? '预览' : 'Preview'}
+                  </button>
+                )}
+                {enableS3 && onSaveToS3 && (
+                  <button
+                    type="button"
+                    className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                    disabled={savingS3Id === att.id}
+                    onClick={() => void handleSaveS3(att)}
+                  >
+                    <CloudUpload size={13} />
+                    {savingS3Id === att.id ? '...' : lang === 'zh' ? '存至 S3' : 'Save S3'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="miuix-btn miuix-btn-primary miuix-btn-sm"
+                  onClick={() => downloadBlob(att.blob, att.filename)}
+                >
+                  <Download size={13} />
+                  {lang === 'zh' ? '下载' : 'Download'}
+                </button>
+              </div>
+            </div>
+          ))}
+          {downloadableAttachments.length > 1 && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+              <button type="button" className="miuix-btn miuix-btn-dark miuix-btn-sm" onClick={handleDownloadAll}>
+                <Download size={13} />
+                {lang === 'zh' ? `下载全部附件 (${downloadableAttachments.length})` : `Download All (${downloadableAttachments.length})`}
+              </button>
+            </div>
+          )}
+        </div>
+      </MiuixDialog>
+
+      {/* Mail Details Modal */}
+      <MiuixDialog
+        open={detailsOpen}
+        title={lang === 'zh' ? '邮件详细信息' : 'Mail Details'}
+        maxWidth={540}
+        onClose={() => setDetailsOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13.5 }}>
+          <div>
+            <div className="miuix-label">{lang === 'zh' ? '主题' : 'Subject'}</div>
+            <div style={{ wordBreak: 'break-word', fontWeight: 600 }}>{mail.subject}</div>
+          </div>
+          <div>
+            <div className="miuix-label">{lang === 'zh' ? '发件人' : 'From'}</div>
+            <div style={{ wordBreak: 'break-all' }}>{mail.source}</div>
+          </div>
+          {mail.originalSource && mail.originalSource !== mail.source && (
+            <div>
+              <div className="miuix-label">{lang === 'zh' ? 'SMTP 信封发件人' : 'SMTP Envelope Sender'}</div>
+              <div style={{ wordBreak: 'break-all' }}>{mail.originalSource}</div>
+            </div>
+          )}
+          <div>
+            <div className="miuix-label">{lang === 'zh' ? '收件邮箱' : 'To'}</div>
+            <div style={{ wordBreak: 'break-all' }}>{mail.address}</div>
+          </div>
+          <div>
+            <div className="miuix-label">{lang === 'zh' ? '接收时间' : 'Received At'}</div>
+            <div className="miuix-tabular">{mail.createdAt}</div>
+          </div>
+          {mail.messageId && (
+            <div>
+              <div className="miuix-label">Message-ID</div>
+              <div className="miuix-mono" style={{ fontSize: 12.5, wordBreak: 'break-all' }}>{mail.messageId}</div>
+            </div>
+          )}
+          <div>
+            <div className="miuix-label">{lang === 'zh' ? '邮件 ID' : 'Mail ID'}</div>
+            <div className="miuix-tabular">{mail.id}</div>
+          </div>
+          {mail.attachments.length > 0 && (
+            <div>
+              <div className="miuix-label">{lang === 'zh' ? `附件 (${mail.attachments.length})` : `Attachments (${mail.attachments.length})`}</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {mail.attachments.map((att) => (
+                  <div key={att.id} style={{ fontSize: 13 }}>
+                    {att.filename} · {formatBytes(att.size)} ({att.mimeType})
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </MiuixDialog>
 
       {/* Pinned Bottom Reply / Forward Bar */}
       {showReplyActions && (
@@ -463,7 +857,7 @@ export function MailReader({
               >
                 <Languages size={15} />
                 <span>
-                  {showTranslated
+                  {activeTranslated
                     ? lang === 'zh'
                       ? '原文'
                       : 'Orig'

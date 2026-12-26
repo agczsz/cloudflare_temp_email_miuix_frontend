@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Eye, Link2, Send, X } from 'lucide-react';
 import type { ApiClientConfig } from '../lib/api';
 import { tempMailApi } from '../lib/api';
-import { sanitizeEmailHtml } from '../lib/mail';
+import { buildSafeEmailIframeDoc } from '../lib/mail';
 import type { ComposeDraft, Lang } from '../lib/types';
 import { MiuixCard } from './MiuixUI';
 
@@ -12,7 +12,11 @@ export function ComposeView({
   address,
   sendBalance,
   draft,
+  draftVersion,
+  sending,
   onChangeDraft,
+  onSendStart,
+  onSendEnd,
   onSent,
   onToast,
 }: {
@@ -21,12 +25,17 @@ export function ComposeView({
   address: string;
   sendBalance: number;
   draft: ComposeDraft;
+  draftVersion: number;
+  sending: boolean;
   onChangeDraft: (next: ComposeDraft) => void;
-  onSent: () => void;
+  onSendStart: (submittedVersion: number, mailboxKey: string) => boolean;
+  onSendEnd: (submittedVersion: number, mailboxKey: string) => void;
+  onSent: (submittedVersion: number, sentContext: { address: string; apiBase: string; jwt: string }) => void;
   onToast: (msg: string) => void;
 }) {
-  const [sending, setSending] = useState(false);
   const [preview, setPreview] = useState(false);
+  const latestVersionRef = useRef(draftVersion);
+  latestVersionRef.current = draftVersion;
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -35,35 +44,36 @@ export function ComposeView({
       onToast(lang === 'zh' ? '请填写收件人、主题和正文' : 'Recipient, subject, and body are required');
       return;
     }
-    setSending(true);
+    const submittedVersion = draftVersion;
+    const sendCfg = apiCfg;
+    const sentContext = {
+      address,
+      apiBase: sendCfg.apiBase,
+      jwt: sendCfg.jwt,
+    };
+    const mailboxKey = `${(sendCfg.apiBase || '').trim().replace(/\/+$/, '')}|${address.trim().toLowerCase()}`;
+    if (!onSendStart(submittedVersion, mailboxKey)) return;
+    const payload = {
+      from_name: draft.fromName.trim(),
+      to_name: draft.toName.trim(),
+      to_mail: draft.toMail.trim(),
+      subject: draft.subject.trim(),
+      content: draft.content,
+      is_html: draft.isHtml,
+      ...(draft.inReplyTo ? { in_reply_to: draft.inReplyTo } : {}),
+      ...(draft.references ? { references: draft.references } : {}),
+    };
     try {
-      await tempMailApi.sendMail(apiCfg, {
-        from_name: draft.fromName.trim(),
-        to_name: draft.toName.trim(),
-        to_mail: draft.toMail.trim(),
-        subject: draft.subject.trim(),
-        content: draft.content,
-        is_html: draft.isHtml,
-        ...(draft.inReplyTo ? { in_reply_to: draft.inReplyTo } : {}),
-        ...(draft.references ? { references: draft.references } : {}),
-      });
+      await tempMailApi.sendMail(sendCfg, payload);
       onToast(lang === 'zh' ? '邮件发送成功' : 'Email sent');
-      onChangeDraft({
-        fromName: '',
-        toName: '',
-        toMail: '',
-        subject: '',
-        content: '',
-        isHtml: false,
-        inReplyTo: '',
-        references: '',
-      });
-      setPreview(false);
-      onSent();
+      if (latestVersionRef.current === submittedVersion) {
+        setPreview(false);
+      }
+      onSent(submittedVersion, sentContext);
     } catch (err: unknown) {
       onToast(err instanceof Error ? err.message : 'Send failed');
     } finally {
-      setSending(false);
+      onSendEnd(submittedVersion, mailboxKey);
     }
   };
 
@@ -85,8 +95,10 @@ export function ComposeView({
                 type="button"
                 className={`miuix-segmented-btn ${!draft.isHtml ? 'active' : ''}`}
                 onClick={() => {
-                  onChangeDraft({ ...draft, isHtml: false });
                   setPreview(false);
+                  if (draft.isHtml) {
+                    onChangeDraft({ ...draft, isHtml: false });
+                  }
                 }}
               >
                 {lang === 'zh' ? '纯文本' : 'Plain Text'}
@@ -94,7 +106,11 @@ export function ComposeView({
               <button
                 type="button"
                 className={`miuix-segmented-btn ${draft.isHtml ? 'active' : ''}`}
-                onClick={() => onChangeDraft({ ...draft, isHtml: true })}
+                onClick={() => {
+                  if (!draft.isHtml) {
+                    onChangeDraft({ ...draft, isHtml: true });
+                  }
+                }}
               >
                 HTML
               </button>
@@ -128,7 +144,7 @@ export function ComposeView({
           >
             <Link2 size={15} style={{ flexShrink: 0 }} />
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {lang === 'zh' ? '会话回复关联头已附加：' : 'Thread headers attached: '}
+              {lang === 'zh' ? '正在回复邮件：' : 'Replying to: '}
               <code className="miuix-mono">{draft.inReplyTo}</code>
             </span>
             <button
@@ -137,7 +153,7 @@ export function ComposeView({
               onClick={() => onChangeDraft({ ...draft, inReplyTo: '', references: '' })}
             >
               <X size={13} />
-              {lang === 'zh' ? '取消关联' : 'Unlink'}
+              {lang === 'zh' ? '清除标记' : 'Clear'}
             </button>
           </div>
         )}
@@ -192,16 +208,17 @@ export function ComposeView({
             <div>
               <label className="miuix-label">{lang === 'zh' ? '正文内容' : 'Body'}</label>
               {preview && draft.isHtml ? (
-                <div
+                <iframe
+                  title="compose-html-preview"
+                  sandbox="allow-popups allow-popups-to-escape-sandbox"
+                  srcDoc={buildSafeEmailIframeDoc(draft.content, 100).iframeDoc}
                   style={{
-                    minHeight: 220,
-                    padding: 16,
+                    width: '100%',
+                    minHeight: 260,
                     borderRadius: 10,
                     border: '1px solid var(--miuix-border)',
                     background: '#ffffff',
-                    color: '#111827',
                   }}
-                  dangerouslySetInnerHTML={{ __html: sanitizeEmailHtml(draft.content) }}
                 />
               ) : (
                 <textarea

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Maximize2,
@@ -8,8 +8,26 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { sanitizeEmailHtml } from '../lib/mail';
+import { buildSafeEmailIframeDoc, splitLinkifiedText } from '../lib/mail';
 import type { Lang, SendboxItem } from '../lib/types';
+
+function renderLinkifiedText(text: string): React.ReactNode {
+  return splitLinkifiedText(text).map((seg, idx) =>
+    seg.href ? (
+      <a
+        key={idx}
+        href={seg.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        style={{ color: 'var(--miuix-primary)', textDecoration: 'underline', wordBreak: 'break-all' }}
+      >
+        {seg.text}
+      </a>
+    ) : (
+      seg.text
+    ),
+  );
+}
 
 function recipientInitial(toName?: string, toMail?: string): string {
   const clean = (toName || toMail || '?').replace(/^["'\s]+/, '');
@@ -40,14 +58,19 @@ export function SendboxView({
     setZoom(100);
   }, [item.id]);
 
-  const renderedHtml = isHtml ? sanitizeEmailHtml(p?.content || '') : '';
-  const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><style>
-    html { zoom: ${zoom}%; }
-    body { margin: 18px 22px; line-height: 1.65; color: #111827; word-break: break-word; overflow-wrap: anywhere; }
-    img { max-width: 100%; height: auto; }
-    pre { overflow-x: auto; background: #f3f4f6; padding: 12px; border-radius: 8px; }
-    a { color: #2563eb; }
-  </style></head><body>${renderedHtml}</body></html>`;
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreen]);
+
+  const { iframeDoc } = useMemo(
+    () => (isHtml ? buildSafeEmailIframeDoc(p?.content || '', zoom) : { iframeDoc: '' }),
+    [isHtml, p?.content, zoom],
+  );
 
   const containerStyle: React.CSSProperties = fullscreen
     ? {
@@ -154,15 +177,19 @@ export function SendboxView({
                 title={`ID: ${item.id}`}
                 onClick={async () => {
                   const val = String(item.id);
-                  await navigator.clipboard.writeText(val);
-                  onToast(lang === 'zh' ? `已复制邮件ID: ${val}` : `Copied Mail ID: ${val}`);
+                  try {
+                    await navigator.clipboard.writeText(val);
+                    onToast(lang === 'zh' ? `已复制邮件ID: ${val}` : `Copied Mail ID: ${val}`);
+                  } catch {
+                    onToast(lang === 'zh' ? '复制失败，请手动复制' : 'Copy failed');
+                  }
                 }}
               >
                 {lang === 'zh' ? `邮件ID: ${item.id}` : `Mail ID: ${item.id}`}
               </button>
               {p?.in_reply_to && (
                 <span className="miuix-badge miuix-badge-primary" style={{ fontSize: 12 }}>
-                  In-Reply-To
+                  {lang === 'zh' ? '回复' : 'Reply'}
                 </span>
               )}
             </div>
@@ -219,7 +246,7 @@ export function SendboxView({
               WebkitFontSmoothing: 'auto',
             }}
           >
-            {p?.content || item.raw}
+            {renderLinkifiedText(p?.content || item.raw)}
           </pre>
         )}
       </div>

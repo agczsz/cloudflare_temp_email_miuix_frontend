@@ -1,17 +1,21 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   AtSign,
   BarChart3,
   Copy,
   Database,
+  Download,
   ExternalLink,
   Inbox,
   KeyRound,
+  Layers,
   Link2,
   LogOut,
   Mail,
+  Menu,
   Moon,
+  Paperclip,
   PenSquare,
   Plus,
   RefreshCw,
@@ -26,13 +30,14 @@ import {
 } from 'lucide-react';
 import type { ApiClientConfig } from '../lib/api';
 import { tempMailApi } from '../lib/api';
-import { parseRawMail } from '../lib/mail';
+import { downloadBlob, formatBytes, normalizeSendboxItem, parseRawMail } from '../lib/mail';
 import type {
   AdminAddressRow,
   AdminSenderRow,
   AdminStatistics,
   AdminTab,
   AdminUserRow,
+  DbVersionInfo,
   Lang,
   OpenSettings,
   ParsedMail,
@@ -41,8 +46,11 @@ import type {
 import { MailReader } from './MailReader';
 import { MiuixCard, MiuixDialog, MiuixSwitch } from './MiuixUI';
 import { SendboxView } from './SendboxView';
+import { TurnstileWidget } from './TurnstileWidget';
 
 const ADMIN_MAIL_PAGE_SIZE = 50;
+const ADMIN_SENDER_PAGE_SIZE = 50;
+const ADMIN_USER_PAGE_SIZE = 30;
 
 function shortDate(dateStr: string): string {
   if (!dateStr) return '';
@@ -126,11 +134,15 @@ export function AdminConsoleView({
   onToast: (msg: string) => void;
 }) {
   const hasAdminAccess = Boolean(apiCfg.adminAuth || isUserAdmin || openSettings?.disableAdminPasswordCheck);
+  const adminLoginNeedsTurnstile = Boolean(openSettings?.enableGlobalTurnstileCheck && openSettings?.cfTurnstileSiteKey);
 
   const [adminPassInput, setAdminPassInput] = useState('');
+  const [adminCfToken, setAdminCfToken] = useState('');
+  const [adminCfResetKey, setAdminCfResetKey] = useState(0);
   const [loggingIn, setLoggingIn] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('overview');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [unknownOnly, setUnknownOnly] = useState(false);
 
   // Overview
@@ -144,6 +156,12 @@ export function AdminConsoleView({
   const [createAddrOpen, setCreateAddrOpen] = useState(false);
   const [newAddrName, setNewAddrName] = useState('');
   const [newAddrDomain, setNewAddrDomain] = useState(openSettings?.domains?.[0] || '');
+  const [batchCreateOpen, setBatchCreateOpen] = useState(false);
+  const [batchCount, setBatchCount] = useState(5);
+  const [batchPrefix, setBatchPrefix] = useState('');
+  const [batchDomain, setBatchDomain] = useState(openSettings?.domains?.[0] || '');
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchResults, setBatchResults] = useState<{ address: string; jwt: string }[]>([]);
   const [resetPassAddr, setResetPassAddr] = useState<AdminAddressRow | null>(null);
   const [resetPassVal, setResetPassVal] = useState('');
   const [credentialInfo, setCredentialInfo] = useState<{ address: string; jwt: string } | null>(null);
@@ -177,6 +195,8 @@ export function AdminConsoleView({
 
   // Senders
   const [senders, setSenders] = useState<AdminSenderRow[]>([]);
+  const [senderCount, setSenderCount] = useState(0);
+  const [senderPage, setSenderPage] = useState(0);
   const [editSender, setEditSender] = useState<AdminSenderRow | null>(null);
   const [editSenderBalance, setEditSenderBalance] = useState(100);
   const [editSenderEnabled, setEditSenderEnabled] = useState(true);
@@ -185,157 +205,335 @@ export function AdminConsoleView({
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [userCount, setUserCount] = useState(0);
   const [userQuery, setUserQuery] = useState('');
+  const [userPage, setUserPage] = useState(0);
   const [roles, setRoles] = useState<{ role: string }[]>([]);
   const [createUserOpen, setCreateUserOpen] = useState(false);
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserPass, setNewUserPass] = useState('');
   const [bindModalUser, setBindModalUser] = useState<AdminUserRow | null>(null);
   const [bindAddressInput, setBindAddressInput] = useState('');
+  const [resetUserPassTarget, setResetUserPassTarget] = useState<AdminUserRow | null>(null);
+  const [resetUserPassVal, setResetUserPassVal] = useState('');
+  const [viewUserAddrsTarget, setViewUserAddrsTarget] = useState<AdminUserRow | null>(null);
+  const [viewUserAddrs, setViewUserAddrs] = useState<AdminAddressRow[]>([]);
+  const [loadingUserAddrs, setLoadingUserAddrs] = useState(false);
+  const viewUserAddrsReqRef = useRef(0);
+  const loadTabDataRef = useRef<() => Promise<void>>(async () => {});
 
   // System
   const [workerConfig, setWorkerConfig] = useState<Record<string, unknown> | null>(null);
+  const [dbVersion, setDbVersion] = useState<DbVersionInfo | null>(null);
+  const [dbBusy, setDbBusy] = useState(false);
   const [cleanType, setCleanType] = useState('mails');
-  const [cleanDays, setCleanDays] = useState(30);
+  const [cleanDaysInput, setCleanDaysInput] = useState('30');
 
   const [loading, setLoading] = useState(false);
+  const [sendingAdminMail, setSendingAdminMail] = useState(false);
+  const [savingSenderQuota, setSavingSenderQuota] = useState(false);
+  const [cleaningUp, setCleaningUp] = useState(false);
+  const [initingTg, setInitingTg] = useState(false);
+  const [creatingAddr, setCreatingAddr] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [bindingUser, setBindingUser] = useState(false);
+  const [resettingAddrPass, setResettingAddrPass] = useState(false);
+  const [resettingUserPass, setResettingUserPass] = useState(false);
+  const adminComposeModalIdRef = useRef(0);
+  const editSenderModalIdRef = useRef(0);
+
+  const apiCfgRef = useRef(apiCfg);
+  apiCfgRef.current = apiCfg;
+  const reqGenRef = useRef(0);
+  const mailsMoreOpRef = useRef(0);
+  const sendboxMoreOpRef = useRef(0);
+  const mailOffsetRef = useRef(0);
+  const sendboxOffsetRef = useRef(0);
+  const adminSessionKey = `${apiCfg.apiBase}|${apiCfg.siteAuth}|${apiCfg.adminAuth}|${apiCfg.userJwt}|${apiCfg.lang}`;
+  const adminSessionKeyRef = useRef(adminSessionKey);
+
+  // Synchronously invalidate in-flight requests if session/backend changes
+  if (adminSessionKeyRef.current !== adminSessionKey) {
+    adminSessionKeyRef.current = adminSessionKey;
+    reqGenRef.current += 1;
+    viewUserAddrsReqRef.current += 1;
+  }
 
   useEffect(() => {
-    if (openSettings?.domains?.length && !newAddrDomain) {
-      setNewAddrDomain(openSettings.domains[0]);
+    setStats(null);
+    setAddresses([]);
+    setAddressCount(0);
+    setMails([]);
+    setMailCount(0);
+    setMailsExhausted(false);
+    setSelectedMailId(null);
+    setSendbox([]);
+    setSendboxCount(0);
+    setSendboxExhausted(false);
+    setSelectedSendboxId(null);
+    setSenders([]);
+    setSenderCount(0);
+    setUsers([]);
+    setUserCount(0);
+    setRoles([]);
+    setWorkerConfig(null);
+    setDbVersion(null);
+    setCredentialInfo(null);
+    setLoadingCredId(null);
+    setViewUserAddrsTarget(null);
+    setViewUserAddrs([]);
+    setLoadingUserAddrs(false);
+    setBatchResults([]);
+    setBatchRunning(false);
+    setLoadingMoreMails(false);
+    setLoadingMoreSendbox(false);
+    setCleaningUp(false);
+    setInitingTg(false);
+    setCreatingAddr(false);
+    setCreatingUser(false);
+    setBindingUser(false);
+    setResettingAddrPass(false);
+    setResettingUserPass(false);
+    setSendingAdminMail(false);
+    setSavingSenderQuota(false);
+    mailOffsetRef.current = 0;
+    sendboxOffsetRef.current = 0;
+    return () => {
+      reqGenRef.current += 1;
+      viewUserAddrsReqRef.current += 1;
+    };
+  }, [adminSessionKey]);
+
+  const selectTab = useCallback((next: AdminTab) => {
+    setTab(next);
+    setMobileMenuOpen(false);
+  }, []);
+
+  const currentTabTitle = useMemo(() => {
+    if (tab === 'mails') {
+      return unknownOnly ? (lang === 'zh' ? '未建地址邮件' : 'Unknown Mails') : lang === 'zh' ? '全部收件' : 'All Mails';
     }
-  }, [openSettings?.domains, newAddrDomain]);
+    if (tab === 'sendbox') return lang === 'zh' ? '全局发件箱' : 'All Sent';
+    if (tab === 'addresses') return lang === 'zh' ? '邮箱地址' : 'Addresses';
+    if (tab === 'senders') return lang === 'zh' ? '发件额度' : 'Send Quotas';
+    if (tab === 'users') return lang === 'zh' ? '用户管理' : 'Users';
+    if (tab === 'system') return lang === 'zh' ? '系统与维护' : 'System';
+    return lang === 'zh' ? '数据概览' : 'Overview';
+  }, [tab, unknownOnly, lang]);
+
+  useEffect(() => {
+    const domains = openSettings?.domains || [];
+    if (domains.length > 0) {
+      if (!newAddrDomain || !domains.includes(newAddrDomain)) setNewAddrDomain(domains[0]);
+      if (!batchDomain || !domains.includes(batchDomain)) setBatchDomain(domains[0]);
+    } else {
+      if (newAddrDomain) setNewAddrDomain('');
+      if (batchDomain) setBatchDomain('');
+    }
+  }, [openSettings?.domains, newAddrDomain, batchDomain]);
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminPassInput.trim() || loggingIn) return;
+    if (adminLoginNeedsTurnstile && !adminCfToken) {
+      onToast(lang === 'zh' ? '请先完成人机验证' : 'Please complete the Turnstile verification');
+      return;
+    }
     setLoggingIn(true);
     try {
-      await tempMailApi.verifyAdminLogin(apiCfg, adminPassInput);
+      await tempMailApi.verifyAdminLogin(
+        apiCfgRef.current,
+        adminPassInput,
+        adminLoginNeedsTurnstile ? adminCfToken : undefined,
+      );
       onAdminAuthenticated(adminPassInput);
       setAdminPassInput('');
+      setAdminCfToken('');
       onToast(lang === 'zh' ? '管理员认证成功' : 'Admin authenticated');
     } catch (err: unknown) {
+      if (adminLoginNeedsTurnstile) {
+        setAdminCfToken('');
+        setAdminCfResetKey((k) => k + 1);
+      }
       onToast(err instanceof Error ? err.message : 'Invalid admin password');
     } finally {
       setLoggingIn(false);
     }
   };
 
-  const parseSendboxRows = (rows: SendboxItem[]): SendboxItem[] =>
-    rows.map((row) => {
-      try {
-        return { ...row, parsed: JSON.parse(row.raw) };
-      } catch {
-        return row;
-      }
-    });
-
   const handleShowCredential = async (row: AdminAddressRow) => {
+    const sess = adminSessionKeyRef.current;
     setLoadingCredId(row.id);
     try {
-      const res = await tempMailApi.adminShowAddressJwt(apiCfg, row.id);
+      const res = await tempMailApi.adminShowAddressJwt(apiCfgRef.current, row.id);
+      if (sess !== adminSessionKeyRef.current) return;
       setCredentialInfo({ address: row.name, jwt: res.jwt });
     } catch (err: unknown) {
+      if (sess !== adminSessionKeyRef.current) return;
       onToast(err instanceof Error ? err.message : 'Failed to fetch credential');
     } finally {
-      setLoadingCredId(null);
+      if (sess === adminSessionKeyRef.current) setLoadingCredId(null);
     }
   };
 
   const loadTabData = useCallback(async () => {
     if (!hasAdminAccess) return;
+    const gen = ++reqGenRef.current;
+    // Release any in-flight pagination busy flags superseded by this refresh/tab switch
+    mailsMoreOpRef.current += 1;
+    sendboxMoreOpRef.current += 1;
+    setLoadingMoreMails(false);
+    setLoadingMoreSendbox(false);
+    const cfg = apiCfgRef.current;
     setLoading(true);
     try {
       if (tab === 'overview') {
-        const res = await tempMailApi.getAdminStatistics(apiCfg, 7);
+        const res = await tempMailApi.getAdminStatistics(cfg, 7);
+        if (gen !== reqGenRef.current) return;
         setStats(res);
       } else if (tab === 'addresses') {
-        const res = await tempMailApi.adminListAddresses(apiCfg, 20, addrPage * 20, addrQuery.trim());
+        const res = await tempMailApi.adminListAddresses(cfg, 20, addrPage * 20, addrQuery.trim());
+        if (gen !== reqGenRef.current) return;
         setAddresses(res.results || []);
         if (addrPage === 0 || (typeof res.count === 'number' && res.count > 0)) {
           setAddressCount(res.count || 0);
         }
       } else if (tab === 'mails') {
-        const res = await tempMailApi.adminListMails(apiCfg, ADMIN_MAIL_PAGE_SIZE, 0, mailAddrFilter.trim(), unknownOnly);
-        const parsed = await Promise.all((res.results || []).map(parseRawMail));
+        const res = await tempMailApi.adminListMails(cfg, ADMIN_MAIL_PAGE_SIZE, 0, mailAddrFilter.trim(), unknownOnly);
+        const rawResults = res.results || [];
+        const parsed = await Promise.all(rawResults.map(parseRawMail));
+        if (gen !== reqGenRef.current) return;
+        mailOffsetRef.current = rawResults.length;
         setMails(parsed);
         setMailCount(typeof res.count === 'number' && res.count > 0 ? res.count : parsed.length);
-        setMailsExhausted(parsed.length < ADMIN_MAIL_PAGE_SIZE);
+        setMailsExhausted(rawResults.length < ADMIN_MAIL_PAGE_SIZE);
       } else if (tab === 'sendbox') {
-        const res = await tempMailApi.adminListSendbox(apiCfg, ADMIN_MAIL_PAGE_SIZE, 0);
-        const list = parseSendboxRows(res.results || []);
+        const res = await tempMailApi.adminListSendbox(cfg, ADMIN_MAIL_PAGE_SIZE, 0);
+        const rawResults = res.results || [];
+        const list = rawResults.map(normalizeSendboxItem);
+        if (gen !== reqGenRef.current) return;
+        sendboxOffsetRef.current = rawResults.length;
         setSendbox(list);
         setSendboxCount(typeof res.count === 'number' && res.count > 0 ? res.count : list.length);
-        setSendboxExhausted(list.length < ADMIN_MAIL_PAGE_SIZE);
+        setSendboxExhausted(rawResults.length < ADMIN_MAIL_PAGE_SIZE);
       } else if (tab === 'senders') {
-        const res = await tempMailApi.adminListSenders(apiCfg, 50, 0);
+        const res = await tempMailApi.adminListSenders(
+          cfg,
+          ADMIN_SENDER_PAGE_SIZE,
+          senderPage * ADMIN_SENDER_PAGE_SIZE,
+        );
+        if (gen !== reqGenRef.current) return;
         setSenders(res.results || []);
+        if (senderPage === 0 || (typeof res.count === 'number' && res.count > 0)) {
+          setSenderCount(res.count || 0);
+        }
       } else if (tab === 'users') {
         const [uRes, rRes] = await Promise.all([
-          tempMailApi.adminListUsers(apiCfg, 30, 0, userQuery.trim()),
-          tempMailApi.adminGetRoles(apiCfg).catch(() => []),
+          tempMailApi.adminListUsers(cfg, ADMIN_USER_PAGE_SIZE, userPage * ADMIN_USER_PAGE_SIZE, userQuery.trim()),
+          tempMailApi.adminGetRoles(cfg).catch(() => []),
         ]);
+        if (gen !== reqGenRef.current) return;
         setUsers(uRes.results || []);
-        setUserCount(uRes.count || 0);
+        if (userPage === 0 || (typeof uRes.count === 'number' && uRes.count > 0)) {
+          setUserCount(uRes.count || 0);
+        }
         setRoles(rRes || []);
       } else if (tab === 'system') {
-        const cfg = await tempMailApi.adminGetWorkerConfig(apiCfg);
-        setWorkerConfig(cfg);
+        const [runtimeCfg, dbInfo] = await Promise.all([
+          tempMailApi.adminGetWorkerConfig(cfg),
+          tempMailApi.adminGetDbVersion(cfg).catch(() => null),
+        ]);
+        if (gen !== reqGenRef.current) return;
+        setWorkerConfig(runtimeCfg);
+        setDbVersion(dbInfo);
       }
     } catch (err: unknown) {
+      if (gen !== reqGenRef.current) return;
       onToast(err instanceof Error ? err.message : 'Admin request failed');
     } finally {
-      setLoading(false);
+      if (gen === reqGenRef.current) {
+        setLoading(false);
+      }
     }
-  }, [hasAdminAccess, tab, apiCfg, addrPage, addrQuery, mailAddrFilter, unknownOnly, userQuery, onToast]);
+  }, [
+    hasAdminAccess,
+    adminSessionKey,
+    tab,
+    addrPage,
+    addrQuery,
+    mailAddrFilter,
+    unknownOnly,
+    senderPage,
+    userPage,
+    userQuery,
+    onToast,
+  ]);
+
+  useEffect(() => {
+    loadTabDataRef.current = loadTabData;
+  }, [loadTabData]);
 
   const loadMoreAdminMails = useCallback(async () => {
     if (loadingMoreMails || loading) return;
+    const gen = reqGenRef.current;
+    const moreOp = ++mailsMoreOpRef.current;
+    const cfg = apiCfgRef.current;
     setLoadingMoreMails(true);
     try {
       const res = await tempMailApi.adminListMails(
-        apiCfg,
+        cfg,
         ADMIN_MAIL_PAGE_SIZE,
-        mails.length,
+        mailOffsetRef.current,
         mailAddrFilter.trim(),
         unknownOnly,
       );
-      const parsedMore = await Promise.all((res.results || []).map(parseRawMail));
+      const rawMore = res.results || [];
+      const parsedMore = await Promise.all(rawMore.map(parseRawMail));
+      if (gen !== reqGenRef.current) return;
+      mailOffsetRef.current += rawMore.length;
       if (typeof res.count === 'number' && res.count > 0) setMailCount(res.count);
-      if (parsedMore.length < ADMIN_MAIL_PAGE_SIZE) setMailsExhausted(true);
+      if (rawMore.length < ADMIN_MAIL_PAGE_SIZE) setMailsExhausted(true);
       setMails((prev) => {
         const seen = new Set(prev.map((m) => String(m.id)));
         const appended = parsedMore.filter((m) => !seen.has(String(m.id)));
-        if (appended.length === 0) setMailsExhausted(true);
         return [...prev, ...appended];
       });
     } catch (err: unknown) {
+      if (gen !== reqGenRef.current) return;
       onToast(err instanceof Error ? err.message : 'Failed to load more mails');
     } finally {
-      setLoadingMoreMails(false);
+      if (moreOp === mailsMoreOpRef.current) {
+        setLoadingMoreMails(false);
+      }
     }
-  }, [apiCfg, loading, loadingMoreMails, mailAddrFilter, mails.length, onToast, unknownOnly]);
+  }, [loading, loadingMoreMails, mailAddrFilter, onToast, unknownOnly]);
 
   const loadMoreAdminSendbox = useCallback(async () => {
     if (loadingMoreSendbox || loading) return;
+    const gen = reqGenRef.current;
+    const moreOp = ++sendboxMoreOpRef.current;
+    const cfg = apiCfgRef.current;
     setLoadingMoreSendbox(true);
     try {
-      const res = await tempMailApi.adminListSendbox(apiCfg, ADMIN_MAIL_PAGE_SIZE, sendbox.length);
-      const more = parseSendboxRows(res.results || []);
+      const res = await tempMailApi.adminListSendbox(cfg, ADMIN_MAIL_PAGE_SIZE, sendboxOffsetRef.current);
+      const rawMore = res.results || [];
+      const more = rawMore.map(normalizeSendboxItem);
+      if (gen !== reqGenRef.current) return;
+      sendboxOffsetRef.current += rawMore.length;
       if (typeof res.count === 'number' && res.count > 0) setSendboxCount(res.count);
-      if (more.length < ADMIN_MAIL_PAGE_SIZE) setSendboxExhausted(true);
+      if (rawMore.length < ADMIN_MAIL_PAGE_SIZE) setSendboxExhausted(true);
       setSendbox((prev) => {
         const seen = new Set(prev.map((x) => String(x.id)));
         const appended = more.filter((x) => !seen.has(String(x.id)));
-        if (appended.length === 0) setSendboxExhausted(true);
         return [...prev, ...appended];
       });
     } catch (err: unknown) {
+      if (gen !== reqGenRef.current) return;
       onToast(err instanceof Error ? err.message : 'Failed to load more sent items');
     } finally {
-      setLoadingMoreSendbox(false);
+      if (moreOp === sendboxMoreOpRef.current) {
+        setLoadingMoreSendbox(false);
+      }
     }
-  }, [apiCfg, loading, loadingMoreSendbox, onToast, sendbox.length]);
+  }, [loading, loadingMoreSendbox, onToast]);
 
   const selectedMail = useMemo(
     () => mails.find((m) => m.id === selectedMailId) || null,
@@ -387,6 +585,7 @@ export function AdminConsoleView({
               <input
                 className="miuix-input"
                 type="password"
+                autoComplete="current-password"
                 required
                 autoFocus
                 placeholder="••••••••"
@@ -394,12 +593,24 @@ export function AdminConsoleView({
                 onChange={(e) => setAdminPassInput(e.target.value)}
               />
             </div>
+            {adminLoginNeedsTurnstile && openSettings?.cfTurnstileSiteKey && (
+              <TurnstileWidget
+                siteKey={openSettings.cfTurnstileSiteKey}
+                resetKey={adminCfResetKey}
+                onToken={setAdminCfToken}
+              />
+            )}
             <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
               <button type="button" className="miuix-btn miuix-btn-outline" style={{ flex: 1 }} onClick={onBackToMail}>
                 <ArrowLeft size={14} />
                 {lang === 'zh' ? '返回邮箱' : 'Back'}
               </button>
-              <button type="submit" className="miuix-btn miuix-btn-dark" style={{ flex: 1 }} disabled={loggingIn}>
+              <button
+                type="submit"
+                className="miuix-btn miuix-btn-dark"
+                style={{ flex: 1 }}
+                disabled={loggingIn || (adminLoginNeedsTurnstile && !adminCfToken)}
+              >
                 <KeyRound size={14} />
                 {loggingIn ? '...' : lang === 'zh' ? '验证进入' : 'Sign In'}
               </button>
@@ -421,8 +632,41 @@ export function AdminConsoleView({
           : 'false'
       }
     >
+      {/* Mobile Top Bar (< 820px) */}
+      <div className="mobile-topbar">
+        <button
+          type="button"
+          className="miuix-btn miuix-btn-ghost miuix-btn-icon"
+          onClick={() => setMobileMenuOpen((v) => !v)}
+          aria-label={lang === 'zh' ? '打开导航菜单' : 'Open navigation menu'}
+        >
+          <Menu size={18} />
+        </button>
+        <span style={{ fontWeight: 700, fontSize: 14.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+          {currentTabTitle}
+        </span>
+        <button
+          type="button"
+          className="miuix-btn miuix-btn-ghost miuix-btn-icon"
+          onClick={loadTabData}
+          disabled={loading}
+          title={lang === 'zh' ? '刷新' : 'Refresh'}
+        >
+          <RefreshCw size={15} />
+        </button>
+      </div>
+
+      {/* Mobile Drawer Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="miuix-dialog-backdrop"
+          style={{ zIndex: 85, backdropFilter: 'none' }}
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
       {/* Admin Left Rail (100% unified with foreground .mail-sidebar) */}
-      <aside className="mail-sidebar">
+      <aside className={`mail-sidebar ${mobileMenuOpen ? 'mobile-open' : ''}`}>
         <div className="mail-sidebar-head" style={{ borderBottom: '1px solid var(--miuix-divider)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
             <div className="mail-avatar">
@@ -454,7 +698,11 @@ export function AdminConsoleView({
           <button
             type="button"
             className="mail-compose-cta"
-            onClick={() => setAdminComposeOpen(true)}
+            onClick={() => {
+              setMobileMenuOpen(false);
+              adminComposeModalIdRef.current += 1;
+              setAdminComposeOpen(true);
+            }}
           >
             <PenSquare size={16} />
             <span>{lang === 'zh' ? '管理员发信' : 'Admin Send'}</span>
@@ -475,7 +723,7 @@ export function AdminConsoleView({
                 key={item.id}
                 type="button"
                 className={`mail-nav-item ${tab === item.id ? 'active' : ''}`}
-                onClick={() => setTab(item.id)}
+                onClick={() => selectTab(item.id)}
               >
                 <Icon size={17} />
                 <span>{item.label}</span>
@@ -502,7 +750,7 @@ export function AdminConsoleView({
                 key={item.id}
                 type="button"
                 className={`mail-nav-item ${tab === item.id ? 'active' : ''}`}
-                onClick={() => setTab(item.id)}
+                onClick={() => selectTab(item.id)}
               >
                 <Icon size={17} />
                 <span>{item.label}</span>
@@ -515,12 +763,28 @@ export function AdminConsoleView({
         </div>
 
         <div className="mail-sidebar-foot" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <button type="button" className="mail-nav-item" style={{ height: 36, fontSize: 13.5 }} onClick={onBackToMail}>
+          <button
+            type="button"
+            className="mail-nav-item"
+            style={{ height: 36, fontSize: 13.5 }}
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onBackToMail();
+            }}
+          >
             <ArrowLeft size={16} />
             <span>{lang === 'zh' ? '返回邮箱主页' : 'Back to Mail'}</span>
           </button>
           {apiCfg.adminAuth && (
-            <button type="button" className="mail-nav-item" style={{ height: 36, fontSize: 13.5, color: 'var(--miuix-error)' }} onClick={onAdminLogout}>
+            <button
+              type="button"
+              className="mail-nav-item"
+              style={{ height: 36, fontSize: 13.5, color: 'var(--miuix-error)' }}
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onAdminLogout();
+              }}
+            >
               <LogOut size={16} />
               <span>{lang === 'zh' ? '退出管理员' : 'Logout Admin'}</span>
             </button>
@@ -639,6 +903,12 @@ export function AdminConsoleView({
                           {mail.aiExtract.result}
                         </span>
                       )}
+                      {mail.attachments.length > 0 && (
+                        <span className="miuix-badge miuix-badge-neutral miuix-tabular" style={{ padding: '1px 6px', fontSize: 11, flexShrink: 0, gap: 3 }}>
+                          <Paperclip size={11} />
+                          {mail.attachments.length}
+                        </span>
+                      )}
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                         {mail.text || '(HTML)'}
                       </span>
@@ -713,10 +983,28 @@ export function AdminConsoleView({
 
           <div className="mail-list-scroll">
             {filteredSendbox.length === 0 ? (
-              <div style={{ padding: '48px 18px', textAlign: 'center', color: 'var(--miuix-on-surface-summary)', fontSize: 13.5 }}>
-                {loading
-                  ? lang === 'zh' ? '正在加载发件记录...' : 'Loading...'
-                  : lang === 'zh' ? '暂无发件记录' : 'No sent messages'}
+              <div style={{ padding: '48px 18px', textAlign: 'center', color: 'var(--miuix-on-surface-summary)', fontSize: 13.5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+                <div>
+                  {loading
+                    ? lang === 'zh' ? '正在加载发件记录...' : 'Loading...'
+                    : sendboxSearch.trim()
+                    ? lang === 'zh' ? '当前已加载记录中无匹配项' : 'No matches in loaded sent messages'
+                    : lang === 'zh' ? '暂无发件记录' : 'No sent messages'}
+                </div>
+                {!loading && !sendboxExhausted && sendboxCount > sendbox.length && (
+                  <button
+                    type="button"
+                    className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                    disabled={loadingMoreSendbox}
+                    onClick={loadMoreAdminSendbox}
+                  >
+                    {loadingMoreSendbox
+                      ? lang === 'zh' ? '正在加载更多...' : 'Loading more...'
+                      : lang === 'zh'
+                      ? `加载更多发件 (${sendbox.length} / ${sendboxCount})`
+                      : `Load more (${sendbox.length} / ${sendboxCount})`}
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -809,13 +1097,17 @@ export function AdminConsoleView({
               showReplyActions={false}
               onClose={() => setSelectedMailId(null)}
               onDelete={async (mail) => {
+                const sess = adminSessionKeyRef.current;
                 try {
-                  await tempMailApi.adminDeleteMail(apiCfg, mail.id);
+                  await tempMailApi.adminDeleteMail(apiCfgRef.current, mail.id);
+                  if (sess !== adminSessionKeyRef.current) return;
                   setMails((prev) => prev.filter((x) => x.id !== mail.id));
                   setMailCount((c) => Math.max(0, c - 1));
+                  mailOffsetRef.current = Math.max(0, mailOffsetRef.current - 1);
                   if (selectedMailId === mail.id) setSelectedMailId(null);
                   onToast(lang === 'zh' ? '已删除邮件' : 'Mail deleted');
                 } catch (err: unknown) {
+                  if (sess !== adminSessionKeyRef.current) return;
                   onToast(err instanceof Error ? err.message : 'Delete failed');
                 }
               }}
@@ -839,13 +1131,17 @@ export function AdminConsoleView({
               enableDelete
               onClose={() => setSelectedSendboxId(null)}
               onDelete={async (id) => {
+                const sess = adminSessionKeyRef.current;
                 try {
-                  await tempMailApi.adminDeleteSendbox(apiCfg, id);
+                  await tempMailApi.adminDeleteSendbox(apiCfgRef.current, id);
+                  if (sess !== adminSessionKeyRef.current) return;
                   setSendbox((prev) => prev.filter((x) => x.id !== id));
                   setSendboxCount((c) => Math.max(0, c - 1));
+                  sendboxOffsetRef.current = Math.max(0, sendboxOffsetRef.current - 1);
                   if (selectedSendboxId === id) setSelectedSendboxId(null);
                   onToast(lang === 'zh' ? '已删除发件记录' : 'Deleted');
                 } catch (err: unknown) {
+                  if (sess !== adminSessionKeyRef.current) return;
                   onToast(err instanceof Error ? err.message : 'Delete failed');
                 }
               }}
@@ -869,7 +1165,7 @@ export function AdminConsoleView({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <h2 style={{ fontSize: 22, fontWeight: 700 }}>{lang === 'zh' ? '运行数据概览' : 'System Overview'}</h2>
-                  <span className="miuix-badge miuix-badge-primary miuix-tabular">{openSettings?.version || 'v1.15.0'}</span>
+                  <span className="miuix-badge miuix-badge-primary miuix-tabular">{openSettings?.version || '—'}</span>
                 </div>
 
                 <div className="miuix-bento-4">
@@ -953,6 +1249,10 @@ export function AdminConsoleView({
                         setAddrPage(0);
                       }}
                     />
+                    <button type="button" className="miuix-btn miuix-btn-outline miuix-btn-sm" onClick={() => setBatchCreateOpen(true)}>
+                      <Layers size={14} />
+                      {lang === 'zh' ? '批量创建' : 'Batch'}
+                    </button>
                     <button type="button" className="miuix-btn miuix-btn-dark miuix-btn-sm" onClick={() => setCreateAddrOpen(true)}>
                       <Plus size={14} />
                       {lang === 'zh' ? '新建邮箱' : 'New'}
@@ -986,8 +1286,15 @@ export function AdminConsoleView({
                                 className="miuix-btn miuix-btn-tinted miuix-btn-sm"
                                 title={lang === 'zh' ? '直接进入该邮箱' : 'Open Mailbox'}
                                 onClick={async () => {
-                                  const res = await tempMailApi.adminShowAddressJwt(apiCfg, row.id);
-                                  onEnterMailbox(res.jwt, row.name);
+                                  const sess = adminSessionKeyRef.current;
+                                  try {
+                                    const res = await tempMailApi.adminShowAddressJwt(apiCfgRef.current, row.id);
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onEnterMailbox(res.jwt, row.name);
+                                  } catch (err: unknown) {
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast(err instanceof Error ? err.message : 'Failed to open mailbox');
+                                  }
                                 }}
                               >
                                 <ExternalLink size={14} />
@@ -1016,13 +1323,58 @@ export function AdminConsoleView({
                               </button>
                               <button
                                 type="button"
+                                className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                                title={lang === 'zh' ? '清空该邮箱收件箱' : 'Clear Inbox'}
+                                onClick={async () => {
+                                  if (!window.confirm(lang === 'zh' ? `确定清空 ${row.name} 的收件箱？` : `Clear inbox of ${row.name}?`)) return;
+                                  try {
+                                    await tempMailApi.adminClearInbox(apiCfgRef.current, row.id);
+                                    onToast(lang === 'zh' ? '收件箱已清空' : 'Inbox cleared');
+                                    void loadTabDataRef.current();
+                                  } catch (err: unknown) {
+                                    onToast(err instanceof Error ? err.message : 'Failed');
+                                  }
+                                }}
+                              >
+                                {lang === 'zh' ? '清收' : 'Clr In'}
+                              </button>
+                              <button
+                                type="button"
+                                className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                                title={lang === 'zh' ? '清空该邮箱发件箱' : 'Clear Sent'}
+                                onClick={async () => {
+                                  if (!window.confirm(lang === 'zh' ? `确定清空 ${row.name} 的发件箱？` : `Clear sent items of ${row.name}?`)) return;
+                                  try {
+                                    await tempMailApi.adminClearSent(apiCfgRef.current, row.id);
+                                    onToast(lang === 'zh' ? '发件箱已清空' : 'Sent cleared');
+                                    void loadTabDataRef.current();
+                                  } catch (err: unknown) {
+                                    onToast(err instanceof Error ? err.message : 'Failed');
+                                  }
+                                }}
+                              >
+                                {lang === 'zh' ? '清发' : 'Clr Out'}
+                              </button>
+                              <button
+                                type="button"
                                 className="miuix-btn miuix-btn-danger miuix-btn-sm"
                                 title={lang === 'zh' ? '删除邮箱' : 'Delete'}
                                 onClick={async () => {
                                   if (!window.confirm(`Delete ${row.name}?`)) return;
-                                  await tempMailApi.adminDeleteAddress(apiCfg, row.id);
-                                  onToast('Deleted');
-                                  loadTabData();
+                                  const sess = adminSessionKeyRef.current;
+                                  try {
+                                    await tempMailApi.adminDeleteAddress(apiCfgRef.current, row.id);
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast('Deleted');
+                                    if (addresses.length <= 1 && addrPage > 0) {
+                                      setAddrPage((p) => Math.max(0, p - 1));
+                                    } else {
+                                      void loadTabDataRef.current();
+                                    }
+                                  } catch (err: unknown) {
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast(err instanceof Error ? err.message : 'Delete failed');
+                                  }
                                 }}
                               >
                                 <Trash2 size={14} />
@@ -1054,7 +1406,7 @@ export function AdminConsoleView({
             {tab === 'senders' && (
               <MiuixCard>
                 <div style={{ padding: '16px 22px', borderBottom: '1px solid var(--miuix-divider)', fontWeight: 700, fontSize: 16.5 }}>
-                  {lang === 'zh' ? '发件权限与额度' : 'Send Quotas'}
+                  {lang === 'zh' ? '发件权限与额度' : 'Send Quotas'} ({senderCount})
                 </div>
                 <div className="miuix-table-wrap">
                   <table className="miuix-table">
@@ -1084,6 +1436,7 @@ export function AdminConsoleView({
                                 type="button"
                                 className="miuix-btn miuix-btn-outline miuix-btn-sm"
                                 onClick={() => {
+                                  editSenderModalIdRef.current += 1;
                                   setEditSender(s);
                                   setEditSenderBalance(s.balance);
                                   setEditSenderEnabled(Boolean(s.enabled));
@@ -1095,9 +1448,20 @@ export function AdminConsoleView({
                                 type="button"
                                 className="miuix-btn miuix-btn-danger miuix-btn-sm"
                                 onClick={async () => {
-                                  await tempMailApi.adminDeleteSender(apiCfg, s.id);
-                                  onToast('Deleted');
-                                  loadTabData();
+                                  const sess = adminSessionKeyRef.current;
+                                  try {
+                                    await tempMailApi.adminDeleteSender(apiCfgRef.current, s.id);
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast('Deleted');
+                                    if (senders.length <= 1 && senderPage > 0) {
+                                      setSenderPage((p) => Math.max(0, p - 1));
+                                    } else {
+                                      void loadTabDataRef.current();
+                                    }
+                                  } catch (err: unknown) {
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast(err instanceof Error ? err.message : 'Delete failed');
+                                  }
                                 }}
                               >
                                 <Trash2 size={12} />
@@ -1108,6 +1472,31 @@ export function AdminConsoleView({
                       ))}
                     </tbody>
                   </table>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 18px', borderTop: '1px solid var(--miuix-divider)' }}>
+                  <span className="miuix-tabular" style={{ fontSize: 13, color: 'var(--miuix-on-surface-summary)' }}>
+                    {lang === 'zh'
+                      ? `第 ${senderPage + 1} / ${Math.max(1, Math.ceil(senderCount / ADMIN_SENDER_PAGE_SIZE))} 页`
+                      : `Page ${senderPage + 1} / ${Math.max(1, Math.ceil(senderCount / ADMIN_SENDER_PAGE_SIZE))}`}
+                  </span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                      disabled={senderPage === 0}
+                      onClick={() => setSenderPage((p) => p - 1)}
+                    >
+                      {lang === 'zh' ? '上一页' : 'Prev'}
+                    </button>
+                    <button
+                      type="button"
+                      className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                      disabled={(senderPage + 1) * ADMIN_SENDER_PAGE_SIZE >= senderCount}
+                      onClick={() => setSenderPage((p) => p + 1)}
+                    >
+                      {lang === 'zh' ? '下一页' : 'Next'}
+                    </button>
+                  </div>
                 </div>
               </MiuixCard>
             )}
@@ -1125,7 +1514,10 @@ export function AdminConsoleView({
                       style={{ width: 230, height: 36, minHeight: 36, padding: '0 12px' }}
                       placeholder={lang === 'zh' ? '搜索用户邮箱...' : 'Search user...'}
                       value={userQuery}
-                      onChange={(e) => setUserQuery(e.target.value)}
+                      onChange={(e) => {
+                        setUserQuery(e.target.value);
+                        setUserPage(0);
+                      }}
                     />
                     <button type="button" className="miuix-btn miuix-btn-dark miuix-btn-sm" onClick={() => setCreateUserOpen(true)}>
                       <Plus size={14} />
@@ -1157,9 +1549,13 @@ export function AdminConsoleView({
                                 style={{ height: 30, padding: '0 8px', width: 130 }}
                                 value={u.role_text || ''}
                                 onChange={async (e) => {
-                                  await tempMailApi.adminUpdateUserRole(apiCfg, u.id, e.target.value);
-                                  onToast('Role updated');
-                                  loadTabData();
+                                  try {
+                                    await tempMailApi.adminUpdateUserRole(apiCfgRef.current, u.id, e.target.value);
+                                    onToast('Role updated');
+                                    void loadTabDataRef.current();
+                                  } catch (err: unknown) {
+                                    onToast(err instanceof Error ? err.message : 'Failed to update role');
+                                  }
                                 }}
                               >
                                 <option value="">(None)</option>
@@ -1171,10 +1567,35 @@ export function AdminConsoleView({
                               <span className="miuix-badge miuix-badge-neutral">{u.role_text || 'default'}</span>
                             )}
                           </td>
-                          <td className="miuix-tabular">{u.address_count}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="miuix-badge miuix-badge-primary miuix-tabular"
+                              style={{ border: 'none', cursor: 'pointer' }}
+                              title={lang === 'zh' ? '查看该用户绑定的邮箱' : 'View bound addresses'}
+                              onClick={async () => {
+                                const reqId = ++viewUserAddrsReqRef.current;
+                                setViewUserAddrsTarget(u);
+                                setViewUserAddrs([]);
+                                setLoadingUserAddrs(true);
+                                try {
+                                  const res = await tempMailApi.adminGetUserBoundAddresses(apiCfgRef.current, u.id);
+                                  if (reqId !== viewUserAddrsReqRef.current) return;
+                                  setViewUserAddrs(Array.isArray(res) ? res : res?.results || []);
+                                } catch (err: unknown) {
+                                  if (reqId !== viewUserAddrsReqRef.current) return;
+                                  onToast(err instanceof Error ? err.message : 'Load failed');
+                                } finally {
+                                  if (reqId === viewUserAddrsReqRef.current) setLoadingUserAddrs(false);
+                                }
+                              }}
+                            >
+                              {u.address_count}
+                            </button>
+                          </td>
                           <td style={{ color: 'var(--miuix-on-surface-summary)' }}>{u.created_at}</td>
                           <td>
-                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 5 }}>
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 5, flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 className="miuix-btn miuix-btn-outline miuix-btn-sm"
@@ -1187,12 +1608,33 @@ export function AdminConsoleView({
                               </button>
                               <button
                                 type="button"
+                                className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                                onClick={() => {
+                                  setResetUserPassTarget(u);
+                                  setResetUserPassVal('');
+                                }}
+                              >
+                                {lang === 'zh' ? '改密' : 'Pwd'}
+                              </button>
+                              <button
+                                type="button"
                                 className="miuix-btn miuix-btn-danger miuix-btn-sm"
                                 onClick={async () => {
                                   if (!window.confirm(`Delete user ${u.user_email}?`)) return;
-                                  await tempMailApi.adminDeleteUser(apiCfg, u.id);
-                                  onToast('User deleted');
-                                  loadTabData();
+                                  const sess = adminSessionKeyRef.current;
+                                  try {
+                                    await tempMailApi.adminDeleteUser(apiCfgRef.current, u.id);
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast('User deleted');
+                                    if (users.length <= 1 && userPage > 0) {
+                                      setUserPage((p) => Math.max(0, p - 1));
+                                    } else {
+                                      void loadTabDataRef.current();
+                                    }
+                                  } catch (err: unknown) {
+                                    if (sess !== adminSessionKeyRef.current) return;
+                                    onToast(err instanceof Error ? err.message : 'Delete failed');
+                                  }
                                 }}
                               >
                                 <Trash2 size={12} />
@@ -1204,32 +1646,132 @@ export function AdminConsoleView({
                     </tbody>
                   </table>
                 </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 18px', borderTop: '1px solid var(--miuix-divider)' }}>
+                  <span className="miuix-tabular" style={{ fontSize: 13, color: 'var(--miuix-on-surface-summary)' }}>
+                    {lang === 'zh'
+                      ? `第 ${userPage + 1} / ${Math.max(1, Math.ceil(userCount / ADMIN_USER_PAGE_SIZE))} 页`
+                      : `Page ${userPage + 1} / ${Math.max(1, Math.ceil(userCount / ADMIN_USER_PAGE_SIZE))}`}
+                  </span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                      disabled={userPage === 0}
+                      onClick={() => setUserPage((p) => p - 1)}
+                    >
+                      {lang === 'zh' ? '上一页' : 'Prev'}
+                    </button>
+                    <button
+                      type="button"
+                      className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                      disabled={(userPage + 1) * ADMIN_USER_PAGE_SIZE >= userCount}
+                      onClick={() => setUserPage((p) => p + 1)}
+                    >
+                      {lang === 'zh' ? '下一页' : 'Next'}
+                    </button>
+                  </div>
+                </div>
               </MiuixCard>
             )}
 
             {/* TAB: SYSTEM */}
             {tab === 'system' && (
               <>
+                {dbVersion && (
+                  <MiuixCard padded>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: 16.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <Database size={17} />
+                          {lang === 'zh' ? '数据库状态与迁移' : 'Database Status & Migration'}
+                        </div>
+                        <div style={{ fontSize: 13.5, color: 'var(--miuix-on-surface-summary)', marginTop: 6 }}>
+                          {lang === 'zh' ? '当前版本：' : 'Current DB: '}
+                          <span className="miuix-tabular" style={{ fontWeight: 600 }}>{dbVersion.current_db_version || 'unknown'}</span>
+                          {' · '}
+                          {lang === 'zh' ? '代码版本：' : 'Code DB: '}
+                          <span className="miuix-tabular" style={{ fontWeight: 600 }}>{dbVersion.code_db_version || '—'}</span>
+                          {typeof dbVersion.database_size === 'number' && (
+                            <>
+                              {' · '}
+                              {lang === 'zh' ? '容量：' : 'Size: '}
+                              <span className="miuix-tabular" style={{ fontWeight: 600 }}>{formatBytes(dbVersion.database_size)}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        {dbVersion.need_initialization && (
+                          <button
+                            type="button"
+                            className="miuix-btn miuix-btn-primary miuix-btn-sm"
+                            disabled={dbBusy}
+                            onClick={async () => {
+                              setDbBusy(true);
+                              try {
+                                await tempMailApi.adminInitDb(apiCfgRef.current);
+                                onToast(lang === 'zh' ? '数据库初始化完成' : 'Database initialized');
+                                void loadTabDataRef.current();
+                              } catch (err: unknown) {
+                                onToast(err instanceof Error ? err.message : 'Init failed');
+                              } finally {
+                                setDbBusy(false);
+                              }
+                            }}
+                          >
+                            {lang === 'zh' ? '初始化数据库' : 'Initialize DB'}
+                          </button>
+                        )}
+                        {dbVersion.need_migration && (
+                          <button
+                            type="button"
+                            className="miuix-btn miuix-btn-dark miuix-btn-sm"
+                            disabled={dbBusy}
+                            onClick={async () => {
+                              setDbBusy(true);
+                              try {
+                                await tempMailApi.adminMigrateDb(apiCfgRef.current);
+                                onToast(lang === 'zh' ? '数据库迁移完成' : 'Migration completed');
+                                void loadTabDataRef.current();
+                              } catch (err: unknown) {
+                                onToast(err instanceof Error ? err.message : 'Migration failed');
+                              } finally {
+                                setDbBusy(false);
+                              }
+                            }}
+                          >
+                            {lang === 'zh' ? '执行数据库迁移' : 'Run Migration'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </MiuixCard>
+                )}
+
                 <MiuixCard padded>
                   <div style={{ fontWeight: 700, fontSize: 16.5, marginBottom: 14, display: 'flex', alignItems: 'center', gap: 8 }}>
                     <Database size={17} />
                     {lang === 'zh' ? '数据清理维护' : 'Data Cleanup'}
                   </div>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <select className="miuix-select" style={{ width: 200 }} value={cleanType} onChange={(e) => setCleanType(e.target.value)}>
+                    <select className="miuix-select" style={{ width: 220 }} value={cleanType} onChange={(e) => setCleanType(e.target.value)}>
                       <option value="mails">mails ({lang === 'zh' ? '收件箱邮件' : 'Inbox'})</option>
                       <option value="mails_unknow">mails_unknow ({lang === 'zh' ? '未知邮件' : 'Unknown'})</option>
                       <option value="sendbox">sendbox ({lang === 'zh' ? '发件箱' : 'Sent'})</option>
-                      <option value="address">address ({lang === 'zh' ? '全部旧邮箱' : 'Old Addresses'})</option>
+                      <option value="addressCreated">addressCreated ({lang === 'zh' ? '全部旧邮箱' : 'Old Addresses'})</option>
                       <option value="inactiveAddress">inactiveAddress ({lang === 'zh' ? '不活跃邮箱' : 'Inactive'})</option>
+                      <option value="unboundAddress">unboundAddress ({lang === 'zh' ? '未绑定邮箱' : 'Unbound'})</option>
+                      <option value="emptyAddress">emptyAddress ({lang === 'zh' ? '空邮箱' : 'Empty'})</option>
+                      <option value="expiredAddress">expiredAddress ({lang === 'zh' ? '已过期邮箱' : 'Expired'})</option>
                     </select>
                     <input
                       className="miuix-input"
                       type="number"
                       min={1}
+                      step={1}
                       style={{ width: 110 }}
-                      value={cleanDays}
-                      onChange={(e) => setCleanDays(Number(e.target.value))}
+                      value={cleanDaysInput}
+                      onChange={(e) => setCleanDaysInput(e.target.value)}
                     />
                     <span style={{ fontSize: 13, color: 'var(--miuix-on-surface-summary)' }}>
                       {lang === 'zh' ? '天前数据' : 'days ago'}
@@ -1237,31 +1779,58 @@ export function AdminConsoleView({
                     <button
                       type="button"
                       className="miuix-btn miuix-btn-danger"
+                      disabled={cleaningUp || !/^[1-9]\d*$/.test(cleanDaysInput.trim())}
                       onClick={async () => {
-                        if (!window.confirm(`Cleanup ${cleanType} older than ${cleanDays} days?`)) return;
+                        if (cleaningUp) return;
+                        const trimmed = cleanDaysInput.trim();
+                        if (!/^[1-9]\d*$/.test(trimmed)) {
+                          onToast(lang === 'zh' ? '请输入大于等于 1 的正整数天数' : 'Enter a positive integer number of days (>= 1)');
+                          return;
+                        }
+                        const days = Number(trimmed);
+                        if (!Number.isSafeInteger(days) || days < 1) {
+                          onToast(lang === 'zh' ? '请输入大于等于 1 的正整数天数' : 'Enter a positive integer number of days (>= 1)');
+                          return;
+                        }
+                        if (!window.confirm(`Cleanup ${cleanType} older than ${days} days?`)) return;
+                        const sess = adminSessionKeyRef.current;
+                        setCleaningUp(true);
                         try {
-                          await tempMailApi.adminCleanup(apiCfg, cleanType, cleanDays);
+                          await tempMailApi.adminCleanup(apiCfgRef.current, cleanType, days);
+                          if (sess !== adminSessionKeyRef.current) return;
                           onToast(lang === 'zh' ? '清理完成' : 'Cleanup completed');
+                          void loadTabDataRef.current();
                         } catch (e: unknown) {
+                          if (sess !== adminSessionKeyRef.current) return;
                           onToast(e instanceof Error ? e.message : 'Cleanup failed');
+                        } finally {
+                          if (sess === adminSessionKeyRef.current) setCleaningUp(false);
                         }
                       }}
                     >
-                      {lang === 'zh' ? '立即清理' : 'Run Cleanup'}
+                      {cleaningUp ? '...' : lang === 'zh' ? '立即清理' : 'Run Cleanup'}
                     </button>
                     <button
                       type="button"
                       className="miuix-btn miuix-btn-outline"
+                      disabled={initingTg}
                       onClick={async () => {
+                        if (initingTg) return;
+                        const sess = adminSessionKeyRef.current;
+                        setInitingTg(true);
                         try {
-                          const res = await tempMailApi.adminInitTelegramWebhook(apiCfg);
+                          const res = await tempMailApi.adminInitTelegramWebhook(apiCfgRef.current);
+                          if (sess !== adminSessionKeyRef.current) return;
                           onToast(res.message || 'Telegram webhook initialized');
                         } catch (e: unknown) {
+                          if (sess !== adminSessionKeyRef.current) return;
                           onToast(e instanceof Error ? e.message : 'Init failed');
+                        } finally {
+                          if (sess === adminSessionKeyRef.current) setInitingTg(false);
                         }
                       }}
                     >
-                      {lang === 'zh' ? '初始化 Telegram Webhook' : 'Init Telegram Webhook'}
+                      {initingTg ? '...' : lang === 'zh' ? '初始化 Telegram Webhook' : 'Init Telegram Webhook'}
                     </button>
                   </div>
                 </MiuixCard>
@@ -1334,8 +1903,12 @@ export function AdminConsoleView({
                 type="button"
                 className="miuix-btn miuix-btn-outline"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(`${window.location.origin}/?jwt=${credentialInfo.jwt}`);
-                  onToast(lang === 'zh' ? '已复制快捷登录链接' : 'Login link copied');
+                  try {
+                    await navigator.clipboard.writeText(`${window.location.origin}/?jwt=${encodeURIComponent(credentialInfo.jwt)}`);
+                    onToast(lang === 'zh' ? '已复制快捷登录链接' : 'Login link copied');
+                  } catch {
+                    onToast(lang === 'zh' ? '复制失败，请手动复制' : 'Copy failed');
+                  }
                 }}
               >
                 <Link2 size={15} />
@@ -1345,8 +1918,12 @@ export function AdminConsoleView({
                 type="button"
                 className="miuix-btn miuix-btn-primary"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(credentialInfo.jwt);
-                  onToast(lang === 'zh' ? '已复制地址凭证 (JWT)' : 'JWT copied');
+                  try {
+                    await navigator.clipboard.writeText(credentialInfo.jwt);
+                    onToast(lang === 'zh' ? '已复制地址凭证 (JWT)' : 'JWT copied');
+                  } catch {
+                    onToast(lang === 'zh' ? '复制失败，请手动复制' : 'Copy failed');
+                  }
                 }}
               >
                 <Copy size={15} />
@@ -1373,14 +1950,21 @@ export function AdminConsoleView({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (creatingAddr) return;
+            const sess = adminSessionKeyRef.current;
+            setCreatingAddr(true);
             try {
-              const res = await tempMailApi.adminCreateAddress(apiCfg, newAddrName.trim(), newAddrDomain);
+              const res = await tempMailApi.adminCreateAddress(apiCfgRef.current, newAddrName.trim(), newAddrDomain);
+              if (sess !== adminSessionKeyRef.current) return;
               onToast(`Created: ${res.address}`);
               setCreateAddrOpen(false);
               setNewAddrName('');
-              loadTabData();
+              void loadTabDataRef.current();
             } catch (err: unknown) {
+              if (sess !== adminSessionKeyRef.current) return;
               onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              if (sess === adminSessionKeyRef.current) setCreatingAddr(false);
             }
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
@@ -1393,7 +1977,9 @@ export function AdminConsoleView({
           </select>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setCreateAddrOpen(false)}>Cancel</button>
-            <button type="submit" className="miuix-btn miuix-btn-dark">Create</button>
+            <button type="submit" className="miuix-btn miuix-btn-dark" disabled={creatingAddr}>
+              {creatingAddr ? '...' : 'Create'}
+            </button>
           </div>
         </form>
       </MiuixDialog>
@@ -1403,33 +1989,69 @@ export function AdminConsoleView({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!resetPassAddr || !resetPassVal.trim()) return;
-            await tempMailApi.adminResetAddressPassword(apiCfg, resetPassAddr.id, resetPassVal.trim());
-            onToast('Password updated');
-            setResetPassAddr(null);
+            if (resettingAddrPass || !resetPassAddr || !resetPassVal.trim()) return;
+            const sess = adminSessionKeyRef.current;
+            setResettingAddrPass(true);
+            try {
+              await tempMailApi.adminResetAddressPassword(apiCfgRef.current, resetPassAddr.id, resetPassVal.trim());
+              if (sess !== adminSessionKeyRef.current) return;
+              onToast('Password updated');
+              setResetPassAddr(null);
+              setResetPassVal('');
+            } catch (err: unknown) {
+              if (sess !== adminSessionKeyRef.current) return;
+              onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              if (sess === adminSessionKeyRef.current) setResettingAddrPass(false);
+            }
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
         >
-          <input className="miuix-input" type="password" required placeholder="New password" value={resetPassVal} onChange={(e) => setResetPassVal(e.target.value)} />
+          <input className="miuix-input" type="password" autoComplete="new-password" required placeholder="New password" value={resetPassVal} onChange={(e) => setResetPassVal(e.target.value)} />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setResetPassAddr(null)}>Cancel</button>
-            <button type="submit" className="miuix-btn miuix-btn-primary">Save</button>
+            <button type="submit" className="miuix-btn miuix-btn-primary" disabled={resettingAddrPass}>
+              {resettingAddrPass ? '...' : 'Save'}
+            </button>
           </div>
         </form>
       </MiuixDialog>
 
       {/* Admin Send Mail Modal */}
-      <MiuixDialog open={adminComposeOpen} title={lang === 'zh' ? '管理员发信' : 'Admin Send Mail'} maxWidth={600} onClose={() => setAdminComposeOpen(false)}>
+      <MiuixDialog
+        open={adminComposeOpen}
+        title={lang === 'zh' ? '管理员发信' : 'Admin Send Mail'}
+        maxWidth={600}
+        onClose={() => {
+          adminComposeModalIdRef.current += 1;
+          setAdminComposeOpen(false);
+        }}
+      >
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (sendingAdminMail) return;
+            const modalId = adminComposeModalIdRef.current;
+            const payload = { ...adminSendForm };
+            setSendingAdminMail(true);
             try {
-              await tempMailApi.adminSendMail(apiCfg, adminSendForm);
+              await tempMailApi.adminSendMail(apiCfgRef.current, payload);
               onToast('Sent');
-              setAdminComposeOpen(false);
-              loadTabData();
+              if (modalId === adminComposeModalIdRef.current) {
+                setAdminComposeOpen(false);
+                setAdminSendForm((prev) => ({
+                  ...prev,
+                  to_name: '',
+                  to_mail: '',
+                  subject: '',
+                  content: '',
+                }));
+              }
+              void loadTabDataRef.current();
             } catch (err: unknown) {
               onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              setSendingAdminMail(false);
             }
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
@@ -1438,16 +2060,44 @@ export function AdminConsoleView({
           <input className="miuix-input" placeholder="From name (optional)" value={adminSendForm.from_name} onChange={(e) => setAdminSendForm({ ...adminSendForm, from_name: e.target.value })} />
           <input className="miuix-input" required type="email" placeholder="To email" value={adminSendForm.to_mail} onChange={(e) => setAdminSendForm({ ...adminSendForm, to_mail: e.target.value })} />
           <input className="miuix-input" required placeholder="Subject" value={adminSendForm.subject} onChange={(e) => setAdminSendForm({ ...adminSendForm, subject: e.target.value })} />
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13.5, color: 'var(--miuix-on-surface-summary)' }}>
+              {lang === 'zh' ? '使用 HTML 格式发送' : 'Send as HTML'}
+            </span>
+            <MiuixSwitch
+              checked={adminSendForm.is_html}
+              onChange={(checked) => setAdminSendForm({ ...adminSendForm, is_html: checked })}
+            />
+          </div>
           <textarea className="miuix-textarea" required rows={7} placeholder="Content" value={adminSendForm.content} onChange={(e) => setAdminSendForm({ ...adminSendForm, content: e.target.value })} />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setAdminComposeOpen(false)}>Cancel</button>
-            <button type="submit" className="miuix-btn miuix-btn-dark">Send</button>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-outline"
+              onClick={() => {
+                adminComposeModalIdRef.current += 1;
+                setAdminComposeOpen(false);
+              }}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="miuix-btn miuix-btn-dark" disabled={sendingAdminMail}>
+              {sendingAdminMail ? (lang === 'zh' ? '发送中...' : 'Sending...') : 'Send'}
+            </button>
           </div>
         </form>
       </MiuixDialog>
 
       {/* Edit Sender Quota Modal */}
-      <MiuixDialog open={Boolean(editSender)} title={lang === 'zh' ? '编辑发件额度' : 'Edit Sender Quota'} subtitle={editSender?.address} onClose={() => setEditSender(null)}>
+      <MiuixDialog
+        open={Boolean(editSender)}
+        title={lang === 'zh' ? '编辑发件额度' : 'Edit Sender Quota'}
+        subtitle={editSender?.address}
+        onClose={() => {
+          editSenderModalIdRef.current += 1;
+          setEditSender(null);
+        }}
+      >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>Enabled</span>
@@ -1458,24 +2108,51 @@ export function AdminConsoleView({
             <input className="miuix-input" type="number" value={editSenderBalance} onChange={(e) => setEditSenderBalance(Number(e.target.value))} />
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setEditSender(null)}>Cancel</button>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-outline"
+              onClick={() => {
+                editSenderModalIdRef.current += 1;
+                setEditSender(null);
+              }}
+            >
+              Cancel
+            </button>
             <button
               type="button"
               className="miuix-btn miuix-btn-primary"
+              disabled={savingSenderQuota}
               onClick={async () => {
-                if (!editSender) return;
-                await tempMailApi.adminUpdateSender(apiCfg, {
-                  address_id: editSender.id,
-                  address: editSender.address,
-                  balance: editSenderBalance,
-                  enabled: editSenderEnabled,
-                });
-                onToast('Updated');
-                setEditSender(null);
-                loadTabData();
+                if (!editSender || savingSenderQuota) return;
+                const modalId = editSenderModalIdRef.current;
+                const targetSender = editSender;
+                const nextBalance = editSenderBalance;
+                const nextEnabled = editSenderEnabled;
+                if (!Number.isFinite(nextBalance) || nextBalance < -1) {
+                  onToast(lang === 'zh' ? '额度必须是大于等于 -1 的数字（-1 表示无限）' : 'Balance must be a number >= -1');
+                  return;
+                }
+                setSavingSenderQuota(true);
+                try {
+                  await tempMailApi.adminUpdateSender(apiCfgRef.current, {
+                    address_id: targetSender.id,
+                    address: targetSender.address,
+                    balance: nextBalance,
+                    enabled: nextEnabled,
+                  });
+                  onToast('Updated');
+                  if (modalId === editSenderModalIdRef.current) {
+                    setEditSender(null);
+                  }
+                  void loadTabDataRef.current();
+                } catch (err: unknown) {
+                  onToast(err instanceof Error ? err.message : 'Update failed');
+                } finally {
+                  setSavingSenderQuota(false);
+                }
               }}
             >
-              Save
+              {savingSenderQuota ? (lang === 'zh' ? '保存中...' : 'Saving...') : 'Save'}
             </button>
           </div>
         </div>
@@ -1486,24 +2163,33 @@ export function AdminConsoleView({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
+            if (creatingUser) return;
+            const sess = adminSessionKeyRef.current;
+            setCreatingUser(true);
             try {
-              await tempMailApi.adminCreateUser(apiCfg, newUserEmail.trim(), newUserPass);
+              await tempMailApi.adminCreateUser(apiCfgRef.current, newUserEmail.trim(), newUserPass);
+              if (sess !== adminSessionKeyRef.current) return;
               onToast('User created');
               setCreateUserOpen(false);
               setNewUserEmail('');
               setNewUserPass('');
-              loadTabData();
+              void loadTabDataRef.current();
             } catch (err: unknown) {
+              if (sess !== adminSessionKeyRef.current) return;
               onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              if (sess === adminSessionKeyRef.current) setCreatingUser(false);
             }
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
         >
           <input className="miuix-input" type="email" required placeholder="user@example.com" value={newUserEmail} onChange={(e) => setNewUserEmail(e.target.value)} />
-          <input className="miuix-input" type="password" required placeholder="Password" value={newUserPass} onChange={(e) => setNewUserPass(e.target.value)} />
+          <input className="miuix-input" type="password" autoComplete="new-password" required placeholder="Password" value={newUserPass} onChange={(e) => setNewUserPass(e.target.value)} />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setCreateUserOpen(false)}>Cancel</button>
-            <button type="submit" className="miuix-btn miuix-btn-dark">Create</button>
+            <button type="submit" className="miuix-btn miuix-btn-dark" disabled={creatingUser}>
+              {creatingUser ? '...' : 'Create'}
+            </button>
           </div>
         </form>
       </MiuixDialog>
@@ -1513,14 +2199,20 @@ export function AdminConsoleView({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!bindModalUser || !bindAddressInput.trim()) return;
+            if (bindingUser || !bindModalUser || !bindAddressInput.trim()) return;
+            const sess = adminSessionKeyRef.current;
+            setBindingUser(true);
             try {
-              await tempMailApi.adminBindAddressToUser(apiCfg, bindModalUser.user_email, bindAddressInput.trim());
+              await tempMailApi.adminBindAddressToUser(apiCfgRef.current, bindModalUser.user_email, bindAddressInput.trim());
+              if (sess !== adminSessionKeyRef.current) return;
               onToast('Bound');
               setBindModalUser(null);
-              loadTabData();
+              void loadTabDataRef.current();
             } catch (err: unknown) {
+              if (sess !== adminSessionKeyRef.current) return;
               onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              if (sess === adminSessionKeyRef.current) setBindingUser(false);
             }
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
@@ -1528,9 +2220,232 @@ export function AdminConsoleView({
           <input className="miuix-input" required placeholder="mailbox@domain.com" value={bindAddressInput} onChange={(e) => setBindAddressInput(e.target.value)} />
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setBindModalUser(null)}>Cancel</button>
-            <button type="submit" className="miuix-btn miuix-btn-primary">Bind</button>
+            <button type="submit" className="miuix-btn miuix-btn-primary" disabled={bindingUser}>
+              {bindingUser ? '...' : 'Bind'}
+            </button>
           </div>
         </form>
+      </MiuixDialog>
+
+      {/* Reset User Password Modal */}
+      <MiuixDialog
+        open={Boolean(resetUserPassTarget)}
+        title={lang === 'zh' ? '重置用户密码' : 'Reset User Password'}
+        subtitle={resetUserPassTarget?.user_email}
+        onClose={() => setResetUserPassTarget(null)}
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (resettingUserPass || !resetUserPassTarget || !resetUserPassVal.trim()) return;
+            const sess = adminSessionKeyRef.current;
+            setResettingUserPass(true);
+            try {
+              await tempMailApi.adminResetUserPassword(apiCfgRef.current, resetUserPassTarget.id, resetUserPassVal.trim());
+              if (sess !== adminSessionKeyRef.current) return;
+              onToast(lang === 'zh' ? '用户密码已更新' : 'User password updated');
+              setResetUserPassTarget(null);
+              setResetUserPassVal('');
+            } catch (err: unknown) {
+              if (sess !== adminSessionKeyRef.current) return;
+              onToast(err instanceof Error ? err.message : 'Failed');
+            } finally {
+              if (sess === adminSessionKeyRef.current) setResettingUserPass(false);
+            }
+          }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <input
+            className="miuix-input"
+            type="password"
+            autoComplete="new-password"
+            required
+            placeholder={lang === 'zh' ? '输入新密码' : 'New password'}
+            value={resetUserPassVal}
+            onChange={(e) => setResetUserPassVal(e.target.value)}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="miuix-btn miuix-btn-outline" onClick={() => setResetUserPassTarget(null)}>Cancel</button>
+            <button type="submit" className="miuix-btn miuix-btn-primary" disabled={resettingUserPass}>
+              {resettingUserPass ? '...' : 'Save'}
+            </button>
+          </div>
+        </form>
+      </MiuixDialog>
+
+      {/* View User Bound Addresses Modal */}
+      <MiuixDialog
+        open={Boolean(viewUserAddrsTarget)}
+        title={lang === 'zh' ? '用户已绑定邮箱' : 'User Bound Addresses'}
+        subtitle={viewUserAddrsTarget?.user_email}
+        maxWidth={560}
+        onClose={() => {
+          viewUserAddrsReqRef.current += 1;
+          setLoadingUserAddrs(false);
+          setViewUserAddrsTarget(null);
+        }}
+      >
+        {loadingUserAddrs ? (
+          <div style={{ padding: '20px 0', textAlign: 'center', fontSize: 13.5, color: 'var(--miuix-on-surface-summary)' }}>
+            {lang === 'zh' ? '加载中...' : 'Loading...'}
+          </div>
+        ) : viewUserAddrs.length === 0 ? (
+          <div style={{ padding: '20px 0', textAlign: 'center', fontSize: 13.5, color: 'var(--miuix-on-surface-summary)' }}>
+            {lang === 'zh' ? '该用户暂未绑定邮箱' : 'No bound addresses'}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {viewUserAddrs.map((addr) => (
+              <div
+                key={addr.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: 'var(--miuix-surface)',
+                  border: '1px solid var(--miuix-border)',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: 14, wordBreak: 'break-all' }}>{addr.name}</div>
+                  <div className="miuix-tabular" style={{ fontSize: 12, color: 'var(--miuix-on-surface-summary)' }}>
+                    ID: {addr.id} · In/Out: {addr.mail_count}/{addr.send_count}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="miuix-btn miuix-btn-tinted miuix-btn-sm"
+                  onClick={async () => {
+                    const sess = adminSessionKeyRef.current;
+                    try {
+                      const res = await tempMailApi.adminShowAddressJwt(apiCfgRef.current, addr.id);
+                      if (sess !== adminSessionKeyRef.current) return;
+                      onEnterMailbox(res.jwt, addr.name);
+                      setViewUserAddrsTarget(null);
+                    } catch (err: unknown) {
+                      if (sess !== adminSessionKeyRef.current) return;
+                      onToast(err instanceof Error ? err.message : 'Failed');
+                    }
+                  }}
+                >
+                  <ExternalLink size={13} />
+                  {lang === 'zh' ? '进入' : 'Open'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </MiuixDialog>
+
+      {/* Batch Create Addresses Modal */}
+      <MiuixDialog
+        open={batchCreateOpen}
+        title={lang === 'zh' ? '批量创建临时邮箱' : 'Batch Create Addresses'}
+        maxWidth={560}
+        onClose={() => { if (!batchRunning) setBatchCreateOpen(false); }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 110px', gap: 8 }}>
+            <input
+              className="miuix-input"
+              placeholder={lang === 'zh' ? '可选前缀' : 'Prefix (opt)'}
+              disabled={batchRunning}
+              value={batchPrefix}
+              onChange={(e) => setBatchPrefix(e.target.value)}
+            />
+            <select
+              className="miuix-select"
+              disabled={batchRunning}
+              value={batchDomain}
+              onChange={(e) => setBatchDomain(e.target.value)}
+            >
+              {(openSettings?.domains || []).map((d) => (
+                <option key={d} value={d}>@{d}</option>
+              ))}
+            </select>
+            <input
+              className="miuix-input"
+              type="number"
+              min={1}
+              max={50}
+              disabled={batchRunning}
+              value={batchCount}
+              onChange={(e) => setBatchCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+            />
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="miuix-btn miuix-btn-dark miuix-btn-sm"
+              disabled={batchRunning || !batchDomain}
+              onClick={async () => {
+                const sess = adminSessionKeyRef.current;
+                setBatchRunning(true);
+                const created: { address: string; jwt: string }[] = [];
+                const charset = 'abcdefghijklmnopqrstuvwxyz0123456789';
+                try {
+                  for (let i = 0; i < batchCount; i++) {
+                    if (sess !== adminSessionKeyRef.current) break;
+                    const bytes = crypto.getRandomValues(new Uint8Array(8));
+                    const rand = Array.from(bytes, (b) => charset[b % charset.length]).join('');
+                    const res = await tempMailApi.adminCreateAddress(
+                      apiCfgRef.current,
+                      `${batchPrefix.trim()}${rand}`,
+                      batchDomain,
+                    );
+                    if (sess !== adminSessionKeyRef.current) break;
+                    created.push({ address: res.address, jwt: res.jwt });
+                    setBatchResults([...created]);
+                  }
+                  if (sess === adminSessionKeyRef.current) {
+                    onToast(lang === 'zh' ? `已批量创建 ${created.length} 个邮箱` : `Created ${created.length} addresses`);
+                    void loadTabDataRef.current();
+                  }
+                } catch (err: unknown) {
+                  if (sess === adminSessionKeyRef.current) {
+                    onToast(err instanceof Error ? err.message : 'Batch create interrupted');
+                  }
+                } finally {
+                  if (sess === adminSessionKeyRef.current) setBatchRunning(false);
+                }
+              }}
+            >
+              <Plus size={14} />
+              {batchRunning
+                ? `${batchResults.length} / ${batchCount}...`
+                : lang === 'zh' ? `生成 ${batchCount} 个邮箱` : `Create ${batchCount}`}
+            </button>
+            {batchResults.length > 0 && (
+              <button
+                type="button"
+                className="miuix-btn miuix-btn-outline miuix-btn-sm"
+                onClick={() => {
+                  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+                  const csv = [
+                    'address,jwt,login_url',
+                    ...batchResults.map((r) => `${esc(r.address)},${esc(r.jwt)},${esc(`${window.location.origin}/?jwt=${encodeURIComponent(r.jwt)}`)}`),
+                  ].join('\n');
+                  downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `mailboxes-${Date.now()}.csv`);
+                }}
+              >
+                <Download size={14} />
+                {lang === 'zh' ? '导出 CSV' : 'Export CSV'}
+              </button>
+            )}
+          </div>
+          {batchResults.length > 0 && (
+            <textarea
+              className="miuix-textarea miuix-mono"
+              readOnly
+              rows={6}
+              style={{ minHeight: 120, fontSize: 12 }}
+              value={batchResults.map((r) => `${r.address}\t${r.jwt}`).join('\n')}
+            />
+          )}
+        </div>
       </MiuixDialog>
     </div>
   );

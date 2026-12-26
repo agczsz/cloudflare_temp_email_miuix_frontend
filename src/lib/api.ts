@@ -6,10 +6,12 @@ import type {
   AdminUserRow,
   AutoReplyConfig,
   BoundAddress,
+  DbVersionInfo,
   Lang,
   MailboxSettings,
   OpenSettings,
   RawMailRow,
+  S3AttachmentItem,
   SendboxItem,
   UserOpenSettings,
   UserSettings,
@@ -40,7 +42,8 @@ async function request<T>(
     'x-lang': cfg.lang,
     ...(init.headers as Record<string, string> | undefined),
   };
-  if (init.body && !headers['Content-Type']) {
+  const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+  if (init.body && !hasContentType) {
     headers['Content-Type'] = 'application/json';
   }
   if (cfg.jwt) headers['Authorization'] = `Bearer ${cfg.jwt}`;
@@ -63,9 +66,13 @@ async function request<T>(
     throw new Error(msg);
   }
   if (!text) return undefined as T;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   try {
     return JSON.parse(text) as T;
   } catch {
+    if (contentType.includes('text/html') || /^\s*<!doctype\s+html/i.test(text) || /^\s*<html[\s>]/i.test(text)) {
+      throw new Error('Unexpected HTML response from server; please check API Base URL or proxy configuration');
+    }
     return text as unknown as T;
   }
 }
@@ -76,17 +83,20 @@ export const tempMailApi = {
     return request<OpenSettings>(cfg, '/open_api/settings');
   },
 
-  async verifyAdminLogin(cfg: ApiClientConfig, rawPassword: string) {
+  async verifyAdminLogin(cfg: ApiClientConfig, rawPassword: string, cfToken?: string) {
     return request<{ status?: string }>(cfg, '/open_api/admin_login', {
       method: 'POST',
-      body: JSON.stringify({ password: await hashPassword(rawPassword) }),
+      body: JSON.stringify({
+        password: await hashPassword(rawPassword),
+        ...(cfToken ? { cf_token: cfToken } : {}),
+      }),
     });
   },
 
   // ---- Mailbox API (/api/*) ----
   createAddress(
     cfg: ApiClientConfig,
-    params: { name?: string; domain: string; expiresAt?: string },
+    params: { name?: string; domain: string; expiresAt?: string; cfToken?: string },
   ) {
     return request<{ jwt: string; address: string; password?: string }>(cfg, '/api/new_address', {
       method: 'POST',
@@ -94,16 +104,18 @@ export const tempMailApi = {
         name: params.name || '',
         domain: params.domain,
         ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
+        ...(params.cfToken ? { cf_token: params.cfToken } : {}),
       }),
     });
   },
 
-  async loginAddress(cfg: ApiClientConfig, email: string, rawPassword: string) {
+  async loginAddress(cfg: ApiClientConfig, email: string, rawPassword: string, cfToken?: string) {
     return request<{ jwt: string; address: string }>(cfg, '/api/address_login', {
       method: 'POST',
       body: JSON.stringify({
         email,
         password: await hashPassword(rawPassword),
+        ...(cfToken ? { cf_token: cfToken } : {}),
       }),
     });
   },
@@ -124,6 +136,10 @@ export const tempMailApi = {
       cfg,
       `/api/mails?limit=${limit}&offset=${offset}`,
     );
+  },
+
+  getMailById(cfg: ApiClientConfig, mailId: number | string) {
+    return request<RawMailRow | null>(cfg, `/api/mail/${mailId}`);
   },
 
   deleteMail(cfg: ApiClientConfig, id: number | string) {
@@ -179,24 +195,51 @@ export const tempMailApi = {
     return request<{ success: boolean }>(cfg, `/api/sendbox/${id}`, { method: 'DELETE' });
   },
 
-  summarizeMail(cfg: ApiClientConfig, mailId: number | string, language: string) {
+  summarizeMail(
+    cfg: ApiClientConfig,
+    mailId: number | string,
+    payload: { subject: string; text: string },
+  ) {
     return request<{ summary?: string; result?: string; text?: string }>(
       cfg,
       `/api/mails/${mailId}/summarize`,
       {
         method: 'POST',
-        body: JSON.stringify({ language }),
+        body: JSON.stringify({
+          subject: payload.subject,
+          text: payload.text,
+        }),
       },
     );
   },
 
-  translateMail(cfg: ApiClientConfig, mailId: number | string, targetLanguage: string) {
-    return request<{ translation?: string; html?: string; text?: string; result?: string }>(
+  translateMail(
+    cfg: ApiClientConfig,
+    mailId: number | string,
+    payload: {
+      subject: string;
+      text?: string;
+      html?: string;
+      targetLanguage: string;
+    },
+  ) {
+    const body: Record<string, string> = {
+      subject: payload.subject,
+      targetLanguage: payload.targetLanguage,
+    };
+    if (payload.html !== undefined) {
+      body.html = payload.html;
+      body.format = 'html';
+    } else {
+      body.text = payload.text ?? '';
+      body.format = 'text';
+    }
+    return request<{ subject?: string; translation?: string; html?: string; text?: string; result?: string }>(
       cfg,
       `/api/mails/${mailId}/translate`,
       {
         method: 'POST',
-        body: JSON.stringify({ targetLanguage }),
+        body: JSON.stringify(body),
       },
     );
   },
@@ -208,7 +251,7 @@ export const tempMailApi = {
   saveAutoReply(cfg: ApiClientConfig, data: AutoReplyConfig) {
     return request<unknown>(cfg, '/api/auto_reply', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify({ auto_reply: data }),
     });
   },
 
@@ -223,6 +266,55 @@ export const tempMailApi = {
     });
   },
 
+  testWebhook(cfg: ApiClientConfig, data: WebhookConfig) {
+    return request<{ success?: boolean; message?: string }>(cfg, '/api/webhook/test', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  // ---- S3 Attachments API (/api/attachment/*) ----
+  listS3Attachments(cfg: ApiClientConfig) {
+    return request<{ results?: S3AttachmentItem[] }>(cfg, '/api/attachment/list');
+  },
+
+  getS3AttachmentDownloadUrl(cfg: ApiClientConfig, key: string) {
+    return request<{ url: string }>(cfg, '/api/attachment/get_url', {
+      method: 'POST',
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  getS3AttachmentPutUrl(cfg: ApiClientConfig, key: string) {
+    return request<{ url: string }>(cfg, '/api/attachment/put_url', {
+      method: 'POST',
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  deleteS3Attachment(cfg: ApiClientConfig, key: string) {
+    return request<{ success: boolean }>(cfg, '/api/attachment/delete', {
+      method: 'POST',
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  async saveAttachmentToS3(
+    cfg: ApiClientConfig,
+    mailId: number | string,
+    filename: string,
+    blob: Blob,
+  ) {
+    const safeName = (filename || 'attachment').replace(/[\\/]/g, '_');
+    const { url } = await this.getS3AttachmentPutUrl(cfg, `${mailId}/${safeName}`);
+    if (!url) throw new Error('Failed to get S3 upload URL');
+    const res = await fetch(url, { method: 'PUT', body: blob });
+    if (!res.ok) {
+      throw new Error(`Upload to S3 failed (HTTP ${res.status})`);
+    }
+    return { success: true };
+  },
+
   // ---- User System API (/user_api/*) ----
   getUserOpenSettings(cfg: ApiClientConfig) {
     return request<UserOpenSettings>(cfg, '/user_api/open_settings');
@@ -232,30 +324,41 @@ export const tempMailApi = {
     return request<UserSettings>(cfg, '/user_api/settings');
   },
 
-  sendUserVerifyCode(cfg: ApiClientConfig, email: string) {
-    return request<{ success: boolean }>(cfg, '/user_api/verify_code', {
+  sendUserVerifyCode(cfg: ApiClientConfig, email: string, cfToken?: string) {
+    return request<{ success?: boolean; expirationTtl?: number }>(cfg, '/user_api/verify_code', {
       method: 'POST',
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({
+        email,
+        ...(cfToken ? { cf_token: cfToken } : {}),
+      }),
     });
   },
 
-  async registerUser(cfg: ApiClientConfig, email: string, rawPassword: string, code?: string) {
+  async registerUser(
+    cfg: ApiClientConfig,
+    email: string,
+    rawPassword: string,
+    code?: string,
+    cfToken?: string,
+  ) {
     return request<{ success: boolean }>(cfg, '/user_api/register', {
       method: 'POST',
       body: JSON.stringify({
         email,
         password: await hashPassword(rawPassword),
         ...(code ? { code } : {}),
+        ...(cfToken ? { cf_token: cfToken } : {}),
       }),
     });
   },
 
-  async loginUser(cfg: ApiClientConfig, email: string, rawPassword: string) {
+  async loginUser(cfg: ApiClientConfig, email: string, rawPassword: string, cfToken?: string) {
     return request<{ jwt: string }>(cfg, '/user_api/login', {
       method: 'POST',
       body: JSON.stringify({
         email,
         password: await hashPassword(rawPassword),
+        ...(cfToken ? { cf_token: cfToken } : {}),
       }),
     });
   },
@@ -306,6 +409,10 @@ export const tempMailApi = {
       cfg,
       `/user_api/sendbox?limit=${limit}&offset=${offset}`,
     );
+  },
+
+  deleteUserSendboxItem(cfg: ApiClientConfig, id: number | string) {
+    return request<{ success: boolean }>(cfg, `/user_api/sendbox/${id}`, { method: 'DELETE' });
   },
 
   // ---- Admin API (/admin/*) ----
@@ -461,6 +568,31 @@ export const tempMailApi = {
     return request<{ success: boolean }>(cfg, '/admin/users/bind_address', {
       method: 'POST',
       body: JSON.stringify({ user_email: userEmail, address }),
+    });
+  },
+
+  adminGetUserBoundAddresses(cfg: ApiClientConfig, userId: number) {
+    return request<{ results?: AdminAddressRow[] } | AdminAddressRow[]>(
+      cfg,
+      `/admin/users/bind_address/${userId}`,
+    );
+  },
+
+  adminGetDbVersion(cfg: ApiClientConfig) {
+    return request<DbVersionInfo>(cfg, '/admin/db_version');
+  },
+
+  adminInitDb(cfg: ApiClientConfig) {
+    return request<{ success?: boolean }>(cfg, '/admin/db_initialize', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  adminMigrateDb(cfg: ApiClientConfig) {
+    return request<{ success?: boolean }>(cfg, '/admin/db_migration', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
 

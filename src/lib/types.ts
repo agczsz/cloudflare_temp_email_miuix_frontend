@@ -22,15 +22,21 @@ export interface OpenSettings {
   addressPasswordLoginOnly?: boolean;
   enableAddressExpiry?: boolean;
   enableSendMail?: boolean;
+  isS3Enabled?: boolean;
+  disableCustomAddressName?: boolean;
+  minAddressLen?: number;
+  maxAddressLen?: number;
+  randomSubdomainDomains?: string[];
+  enableRedeemCode?: boolean;
   disableAdminPasswordCheck?: boolean;
-  announcement?: string;
+  cfTurnstileSiteKey?: string;
+  enableGlobalTurnstileCheck?: boolean;
   version?: string;
 }
 
 export interface UserOpenSettings {
   enable: boolean;
   enableMailVerify: boolean;
-  oauth2ClientIDs?: { clientID: string; name: string; icon?: string }[];
 }
 
 export interface UserSettings {
@@ -82,13 +88,28 @@ export interface ParsedAttachment {
   filename: string;
   mimeType: string;
   size: number;
-  url: string;
+  blob: Blob;
+  isInline?: boolean;
+}
+
+export interface S3AttachmentItem {
+  key: string;
+}
+
+export interface DbVersionInfo {
+  need_initialization?: boolean;
+  need_migration?: boolean;
+  current_db_version?: string;
+  code_db_version?: string;
+  database_size?: number | null;
 }
 
 export interface ParsedMail {
   id: number | string;
   source: string;
   originalSource: string;
+  replyToAddress: string;
+  replyToName: string;
   address: string;
   subject: string;
   text: string;
@@ -148,6 +169,8 @@ export interface WebhookConfig {
   method: string;
   headers: string;
   body: string;
+  filter?: unknown;
+  [key: string]: unknown;
 }
 
 export interface AdminStatistics {

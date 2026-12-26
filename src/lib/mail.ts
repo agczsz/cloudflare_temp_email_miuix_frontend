@@ -1,6 +1,144 @@
 import PostalMime from 'postal-mime';
 import DOMPurify from 'dompurify';
-import type { ComposeDraft, ParsedMail, RawMailRow } from './types';
+import type { ComposeDraft, ParsedMail, RawMailRow, SendboxItem } from './types';
+
+function parseAddressString(rawAddr: string): { name: string; address: string } {
+  const trimmed = (rawAddr || '').trim();
+  if (!trimmed) return { name: '', address: '' };
+  const angleMatch = /^(.*?)\s*<([^<>\s]+@[^<>\s]+)>$/.exec(trimmed);
+  if (angleMatch) {
+    return {
+      name: angleMatch[1].replace(/^["']|["']$/g, '').trim(),
+      address: angleMatch[2].trim(),
+    };
+  }
+  const bareMatch = /([^\s<>,;]+@[^\s<>,;]+)/.exec(trimmed);
+  if (bareMatch) {
+    return { name: '', address: bareMatch[1].trim() };
+  }
+  return { name: '', address: trimmed };
+}
+
+export function htmlToReadableText(html: string): string {
+  if (!html) return '';
+  const clean = sanitizeEmailHtml(html);
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const doc = new DOMParser().parseFromString(clean, 'text/html');
+      doc.querySelectorAll('style, script, noscript').forEach((el) => el.remove());
+      doc.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+      doc.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote').forEach((el) => {
+        el.append('\n');
+      });
+      const text = (doc.body?.textContent || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (text) return text;
+    } catch {
+      /* fallback below */
+    }
+  }
+  return clean
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export function previewBlobInNewTab(blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const win = window.open(url, '_blank', 'noopener,noreferrer');
+  if (!win) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 120_000);
+}
+
+export function normalizeSendboxItem(row: SendboxItem): SendboxItem {
+  try {
+    const data = JSON.parse(row.raw) as Record<string, unknown>;
+    if (!data || typeof data !== 'object') return row;
+
+    let content = '';
+    let isHtml = Boolean(data.is_html);
+    if (typeof data.content === 'string') {
+      content = data.content;
+    } else if (Array.isArray(data.content) && data.content.length > 0) {
+      // Legacy MailChannels / v1 sendbox payload: content: [{ type, value }]
+      const entries = data.content as Array<{ type?: unknown; value?: unknown }>;
+      const htmlEntry = entries.find(
+        (e) =>
+          typeof e?.type === 'string' &&
+          e.type.toLowerCase().includes('html') &&
+          typeof e?.value === 'string' &&
+          e.value.trim().length > 0,
+      );
+      const nonEmptyEntry = entries.find((e) => typeof e?.value === 'string' && e.value.trim().length > 0);
+      const firstEntry = htmlEntry || nonEmptyEntry || entries.find((e) => typeof e?.value === 'string') || entries[0];
+      if (firstEntry && typeof firstEntry.value === 'string') {
+        content = firstEntry.value;
+      }
+      if (firstEntry && typeof firstEntry.type === 'string' && firstEntry.type.toLowerCase().includes('html')) {
+        isHtml = true;
+      }
+    } else if (data.content != null) {
+      content = String(data.content);
+    }
+
+    let toMail = typeof data.to_mail === 'string' ? data.to_mail : '';
+    let toName = typeof data.to_name === 'string' ? data.to_name : '';
+    if (!toMail && Array.isArray(data.personalizations)) {
+      const firstP = data.personalizations[0] as { to?: Array<{ email?: unknown; name?: unknown }> } | undefined;
+      const firstTo = Array.isArray(firstP?.to) ? firstP.to[0] : undefined;
+      if (firstTo) {
+        if (typeof firstTo.email === 'string') toMail = firstTo.email;
+        if (!toName && typeof firstTo.name === 'string') toName = firstTo.name;
+      }
+    }
+
+    let fromName = typeof data.from_name === 'string' ? data.from_name : '';
+    if (!fromName && data.from && typeof data.from === 'object') {
+      const fromObj = data.from as { name?: unknown };
+      if (typeof fromObj.name === 'string') fromName = fromObj.name;
+    }
+
+    return {
+      ...row,
+      parsed: {
+        to_mail: toMail || undefined,
+        to_name: toName || undefined,
+        from_name: fromName || undefined,
+        subject: typeof data.subject === 'string' ? data.subject : undefined,
+        content,
+        is_html: isHtml,
+        in_reply_to: typeof data.in_reply_to === 'string' ? data.in_reply_to : undefined,
+        references: typeof data.references === 'string' ? data.references : undefined,
+      },
+    };
+  } catch {
+    return row;
+  }
+}
 
 function extractHeaderFromRaw(raw: string, headerName: string): string {
   if (!raw) return '';
@@ -95,6 +233,10 @@ function inferMimeType(mimeType?: string, filename?: string | null): string {
       return 'image/x-icon';
     case 'avif':
       return 'image/avif';
+    case 'pdf':
+      return 'application/pdf';
+    case 'txt':
+      return 'text/plain';
     default:
       return clean || 'application/octet-stream';
   }
@@ -120,47 +262,79 @@ export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
 
   try {
     const parsed = await PostalMime.parse(raw);
-    const fromAddr = parsed.from?.address || row.source;
-    const displaySource = parsed.from?.name && parsed.from?.address
-      ? `${parsed.from.name} <${parsed.from.address}>`
-      : fromAddr;
+    const fromAddress = parsed.from?.address?.trim() || '';
+    const fromName = parsed.from?.name?.trim() || '';
+    const displayAddr = fromAddress || row.source;
+    const displaySource = fromName && fromAddress
+      ? `${fromName} <${fromAddress}>`
+      : displayAddr;
+
+    // Resolve explicit reply target: Reply-To -> From -> stored envelope source
+    const firstReplyTo = (parsed.replyTo || []).find((entry) => entry?.address?.trim());
+    const replyToAddress = firstReplyTo?.address?.trim() || fromAddress || row.source;
+    const replyToName = firstReplyTo?.address?.trim()
+      ? (firstReplyTo.name?.trim() || '')
+      : fromAddress
+      ? fromName
+      : '';
 
     let html = parsed.html || '';
+    const referencedCids = new Set<string>();
+    if (html) {
+      const cidRefRe = /cid:\s*(?:<([^<>]+)>|((?:(?!&(?:quot|apos|#39|#34);)[^\s"'`<>()\\])+))/gi;
+      let cidMatch: RegExpExecArray | null;
+      while ((cidMatch = cidRefRe.exec(html)) !== null) {
+        const rawRef = String(cidMatch[1] || cidMatch[2] || '').trim();
+        if (!rawRef) continue;
+        referencedCids.add(rawRef.toLowerCase());
+        try {
+          referencedCids.add(decodeURIComponent(rawRef).toLowerCase());
+        } catch {
+          /* ignore invalid URI encoding */
+        }
+      }
+    }
+
     const cidMap = new Map<string, string>();
     const attachments = (parsed.attachments || []).map((att, idx) => {
       const contentBytes = toUint8Array(att.content, att.encoding);
       const resolvedMime = inferMimeType(att.mimeType, att.filename);
       const blob = new Blob([contentBytes], { type: resolvedMime });
-      const url = URL.createObjectURL(blob);
+      const cleanCid = att.contentId ? att.contentId.replace(/^<|>$/g, '').trim() : '';
+      const cleanFilename = (att.filename || '').trim();
+      const cidKey = cleanCid.toLowerCase();
+      let decodedCidKey = cidKey;
+      try {
+        decodedCidKey = decodeURIComponent(cleanCid).toLowerCase();
+      } catch {
+        /* ignore invalid URI encoding */
+      }
+      const fnameKey = cleanFilename.toLowerCase();
+      const referencedInHtml = Boolean(
+        (cidKey && (referencedCids.has(cidKey) || referencedCids.has(decodedCidKey))) ||
+          (fnameKey && referencedCids.has(fnameKey)),
+      );
+      const isInline = Boolean((att.disposition === 'inline' || att.related || cleanCid) && referencedInHtml);
 
       // Build inline data: URI map so cid: images render reliably inside sandboxed iframe srcDoc
       if (att.contentId || att.disposition === 'inline' || att.related) {
         const dataUrl = `data:${resolvedMime};base64,${bytesToBase64(contentBytes)}`;
-        if (att.contentId) {
-          const cleanCid = att.contentId.replace(/^<|>$/g, '').trim();
-          if (cleanCid) {
-            cidMap.set(cleanCid.toLowerCase(), dataUrl);
-            try {
-              cidMap.set(decodeURIComponent(cleanCid).toLowerCase(), dataUrl);
-            } catch {
-              /* ignore invalid URI encoding */
-            }
-          }
+        if (cleanCid) {
+          cidMap.set(cidKey, dataUrl);
+          cidMap.set(decodedCidKey, dataUrl);
         }
-        if (att.filename) {
-          const fname = att.filename.trim().toLowerCase();
-          if (fname && !cidMap.has(fname)) {
-            cidMap.set(fname, dataUrl);
-          }
+        if (fnameKey && !cidMap.has(fnameKey)) {
+          cidMap.set(fnameKey, dataUrl);
         }
       }
 
       return {
-        id: att.contentId || `${row.id}-${idx}`,
-        filename: att.filename || `attachment-${idx + 1}`,
+        id: cleanCid || `${row.id}-${idx}`,
+        filename: cleanFilename || (cleanCid ? cleanCid.split('@')[0] : '') || `attachment-${idx + 1}`,
         mimeType: resolvedMime,
         size: contentBytes.byteLength,
-        url,
+        blob,
+        isInline,
       };
     });
 
@@ -186,6 +360,8 @@ export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
       id: row.id,
       source: displaySource,
       originalSource: row.source,
+      replyToAddress,
+      replyToName,
       address: row.address,
       subject: parsed.subject || '(No Subject)',
       text: parsed.text || '',
@@ -200,10 +376,15 @@ export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
       aiExtract,
     };
   } catch {
+    const rawReplyTo = parseAddressString(extractHeaderFromRaw(raw, 'reply-to'));
+    const rawFrom = parseAddressString(extractHeaderFromRaw(raw, 'from'));
+    const replyTarget = rawReplyTo.address ? rawReplyTo : rawFrom.address ? rawFrom : parseAddressString(row.source);
     return {
       id: row.id,
-      source: row.source,
+      source: rawFrom.address ? (rawFrom.name ? `${rawFrom.name} <${rawFrom.address}>` : rawFrom.address) : row.source,
       originalSource: row.source,
+      replyToAddress: replyTarget.address || row.source,
+      replyToName: replyTarget.name,
       address: row.address,
       subject: extractHeaderFromRaw(raw, 'subject') || '(No Subject)',
       text: raw,
@@ -220,22 +401,234 @@ export async function parseRawMail(row: RawMailRow): Promise<ParsedMail> {
   }
 }
 
+const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBTAA7';
+const REMOTE_URL_ATTRS = new Set(['src', 'srcset', 'imagesrcset', 'poster', 'background']);
+const CSS_FETCHES_RE = /url\(|image-set|image\(|cross-fade|element\(|@import/i;
+const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+const CSS_FUNC_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'"\s)]+))\s*\)/gi;
+const CSS_IMPORT_STR_RE = /(@import\s+)(["'])([^"']*)\2/gi;
+const CSS_IMAGESET_BLOCK_RE = /((?:image-set|image|cross-fade)\s*\()([^()]*)\)/gi;
+const CSS_QUOTED_STR_RE = /(["'])([^"']*)\1/g;
+const CSS_ESCAPE_RE = /\\([0-9a-f]{1,6})[ \t\r\n\f]?|\\([^\r\n\f0-9a-f])/gi;
+
+function isLocalUrl(value: string): boolean {
+  const trimmed = (value || '').trim();
+  if (!trimmed) return true;
+  if (/^(?:cid:|blob:|data:image\/)/i.test(trimmed)) return true;
+  if (/^[/.?#]/.test(trimmed)) return !/^[/\\]{2}/.test(trimmed);
+  return !/[:\\]/.test(trimmed);
+}
+
+function decodeCssTextForCheck(cssText: string): string {
+  return cssText.replace(CSS_ESCAPE_RE, (_m, hex, escaped) => {
+    if (!hex) return escaped;
+    const cp = Number.parseInt(hex, 16);
+    if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\uFFFD';
+    return String.fromCodePoint(cp);
+  });
+}
+
+function blockRemoteCssUrls(cssText: string, onBlocked: () => void): string {
+  const stripped = cssText.includes('/*') ? cssText.replace(CSS_COMMENT_RE, '') : cssText;
+  const normalized = stripped.includes('\\') ? decodeCssTextForCheck(stripped) : stripped;
+  if (!CSS_FETCHES_RE.test(normalized)) return cssText;
+
+  let changed = false;
+  let result = normalized.replace(CSS_FUNC_URL_RE, (match, dq, sq, bare) => {
+    const token = dq ?? sq ?? bare ?? '';
+    if (isLocalUrl(token)) return match;
+    onBlocked();
+    changed = true;
+    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
+    return `url(${quote}${TRANSPARENT_PIXEL}${quote})`;
+  });
+
+  result = result.replace(CSS_IMPORT_STR_RE, (match, prefix, quote, urlValue) => {
+    if (isLocalUrl(urlValue)) return match;
+    onBlocked();
+    changed = true;
+    return `${prefix}${quote}${TRANSPARENT_PIXEL}${quote}`;
+  });
+
+  if (/(?:image-set|image|cross-fade)\s*\(/i.test(result)) {
+    result = result.replace(CSS_IMAGESET_BLOCK_RE, (blockMatch, head, body) => {
+      const cleanedBody = String(body).replace(CSS_QUOTED_STR_RE, (strMatch, quote, urlValue) => {
+        if (isLocalUrl(urlValue)) return strMatch;
+        onBlocked();
+        changed = true;
+        return `${quote}${TRANSPARENT_PIXEL}${quote}`;
+      });
+      return cleanedBody === body ? blockMatch : `${head}${cleanedBody})`;
+    });
+  }
+
+  return changed ? result : cssText;
+}
+
+let emailPurifierInstance: ReturnType<typeof DOMPurify> | null = null;
+let blockingPurifierInstance: ReturnType<typeof DOMPurify> | null = null;
+let lastBlockedRemoteCount = 0;
+
+function enforceExternalLinksBlank(node: Element): void {
+  if (node.tagName !== 'A' && node.tagName !== 'AREA') return;
+  const href = (node.getAttribute('href') || '').trim();
+  if (!href) return;
+  // Keep in-page anchors and non-HTTP handler schemes out of blank tabs
+  if (href.startsWith('#') || /^(?:mailto|tel|sms|callto|xmpp):/i.test(href)) {
+    node.removeAttribute('target');
+    return;
+  }
+  node.setAttribute('target', '_blank');
+  node.setAttribute('rel', 'noopener noreferrer');
+}
+
+function getEmailPurifier(): ReturnType<typeof DOMPurify> {
+  if (emailPurifierInstance) return emailPurifierInstance;
+  const p = typeof window !== 'undefined' ? DOMPurify(window) : DOMPurify;
+  p.addHook('afterSanitizeAttributes', (node) => {
+    enforceExternalLinksBlank(node as Element);
+  });
+  emailPurifierInstance = p;
+  return p;
+}
+
+function getBlockingEmailPurifier(): ReturnType<typeof DOMPurify> {
+  if (blockingPurifierInstance) return blockingPurifierInstance;
+  const p = typeof window !== 'undefined' ? DOMPurify(window) : DOMPurify;
+  p.addHook('uponSanitizeAttribute', (node, data) => {
+    if (!REMOTE_URL_ATTRS.has(data.attrName)) return;
+    if (data.attrName === 'srcset' || data.attrName === 'imagesrcset') {
+      const allLocal = String(data.attrValue || '')
+        .split(',')
+        .map((c) => c.trim().split(/\s+/)[0])
+        .filter(Boolean)
+        .every(isLocalUrl);
+      if (allLocal) return;
+    } else if (isLocalUrl(data.attrValue)) {
+      return;
+    }
+    lastBlockedRemoteCount += 1;
+    if (data.attrName === 'src' && (node as Element).tagName === 'IMG') {
+      // Mutate attrValue so DOMPurify keeps the 1x1 transparent placeholder instead of removing `src`
+      data.attrValue = TRANSPARENT_PIXEL;
+      data.keepAttr = true;
+    } else {
+      data.keepAttr = false;
+    }
+  });
+  p.addHook('afterSanitizeElements', (node) => {
+    const el = node as Element;
+    if (el.tagName === 'STYLE' && el.textContent) {
+      const cleaned = blockRemoteCssUrls(el.textContent, () => {
+        lastBlockedRemoteCount += 1;
+      });
+      if (cleaned !== el.textContent) el.textContent = cleaned;
+    }
+  });
+  p.addHook('afterSanitizeAttributes', (node) => {
+    const el = node as Element;
+    enforceExternalLinksBlank(el);
+    const style = el.getAttribute?.('style');
+    if (style) {
+      const cleaned = blockRemoteCssUrls(style, () => {
+        lastBlockedRemoteCount += 1;
+      });
+      if (cleaned !== style) el.setAttribute('style', cleaned);
+    }
+  });
+  blockingPurifierInstance = p;
+  return p;
+}
+
 export function sanitizeEmailHtml(html: string): string {
-  return DOMPurify.sanitize(html, {
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
+  return getEmailPurifier().sanitize(html || '', {
+    FORBID_TAGS: ['base', 'meta', 'script', 'link', 'iframe', 'frame', 'frameset', 'object', 'embed', 'form'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick'],
+    ADD_TAGS: ['style'],
+    ADD_ATTR: ['target', 'rel'],
+    FORCE_BODY: true,
     ADD_DATA_URI_TAGS: ['img', 'source'],
   });
 }
 
-export function buildReplyDraft(mail: ParsedMail): ComposeDraft {
-  let toName = '';
-  let toMail = mail.originalSource;
-  const match = /^(.+?)\s*<([^>]+)>$/.exec(mail.source);
-  if (match) {
-    toName = match[1].replace(/^"|"$/g, '').trim();
-    toMail = match[2].trim();
+export function buildSafeEmailIframeDoc(
+  rawHtml: string,
+  zoom: number,
+  options?: { blockRemoteImages?: boolean },
+): { iframeDoc: string; blockedRemoteCount: number } {
+  let renderedHtml = '';
+  let blockedRemoteCount = 0;
+
+  if (options?.blockRemoteImages) {
+    lastBlockedRemoteCount = 0;
+    renderedHtml = getBlockingEmailPurifier().sanitize(rawHtml || '', {
+      FORBID_TAGS: ['base', 'meta', 'script', 'link', 'iframe', 'frame', 'frameset', 'object', 'embed', 'form'],
+      FORBID_ATTR: ['onerror', 'onload', 'onclick'],
+      ADD_TAGS: ['style'],
+      ADD_ATTR: ['target', 'rel'],
+      FORCE_BODY: true,
+      ADD_DATA_URI_TAGS: ['img', 'source'],
+    });
+    blockedRemoteCount = lastBlockedRemoteCount;
+  } else {
+    renderedHtml = sanitizeEmailHtml(rawHtml || '');
   }
+
+  const safeZoom = Math.max(50, Math.min(200, Math.round(Number(zoom) || 100)));
+  // Per-link target="_blank" rel="noopener noreferrer" is enforced via DOMPurify hook above
+  // (avoids turning #anchors or mailto:/tel: links into blank tabs via <base target="_blank">)
+  const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html { zoom: ${safeZoom}%; }
+    body { margin: 18px 22px; line-height: 1.65; color: #111827; word-break: break-word; overflow-wrap: anywhere; }
+    img { max-width: 100%; height: auto; }
+    pre { overflow-x: auto; background: #f3f4f6; padding: 12px; border-radius: 8px; }
+    a { color: #2563eb; }
+  </style></head><body>${renderedHtml}</body></html>`;
+
+  return { iframeDoc, blockedRemoteCount };
+}
+
+export interface LinkifiedSegment {
+  text: string;
+  href?: string;
+}
+
+const PLAIN_URL_RE = /https?:\/\/[^\s<>"'`)\]]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?，。；：！？]+$/;
+
+export function splitLinkifiedText(text: string): LinkifiedSegment[] {
+  if (!text) return [];
+  const segments: LinkifiedSegment[] = [];
+  let lastIndex = 0;
+  PLAIN_URL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLAIN_URL_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, match.index) });
+    }
+    const raw = match[0];
+    const clean = raw.replace(TRAILING_PUNCT_RE, '');
+    const trailing = raw.slice(clean.length);
+    if (clean) {
+      segments.push({ text: clean, href: clean });
+    }
+    if (trailing) {
+      segments.push({ text: trailing });
+    }
+    lastIndex = match.index + raw.length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex) });
+  }
+  return segments;
+}
+
+export function buildReplyDraft(mail: ParsedMail): ComposeDraft {
+  const fallbackParsed = parseAddressString(mail.source);
+  const toMail = (mail.replyToAddress || fallbackParsed.address || mail.originalSource).trim();
+  const toName = mail.replyToAddress
+    ? (mail.replyToName || '').trim()
+    : fallbackParsed.name;
 
   const rawSubject = (mail.subject || '').trim();
   const hasPrefix = /^(re|回复|回覆)\s*[:：]/i.test(rawSubject);
@@ -245,7 +638,7 @@ export function buildReplyDraft(mail: ParsedMail): ComposeDraft {
   const existingRefs = splitMessageIds(mail.references || extractHeaderFromRaw(mail.raw, 'references'));
   const refChain = [...new Set([...existingRefs, ...(originalMessageId ? [originalMessageId] : [])])].join(' ');
 
-  const quotedText = (mail.text || '').trim();
+  const quotedText = (mail.text || '').trim() || (mail.html ? htmlToReadableText(mail.html) : '');
   const quoteBlock = quotedText
     ? `\n\n--- On ${mail.createdAt}, ${mail.source} wrote ---\n` +
       quotedText.split(/\r?\n/).map((l) => `> ${l}`).join('\n')
@@ -267,12 +660,14 @@ export function buildForwardDraft(mail: ParsedMail): ComposeDraft {
   const rawSubject = (mail.subject || '').trim();
   const subject = /^(fwd|fw|转发)\s*[:：]/i.test(rawSubject) ? rawSubject : `Fwd: ${rawSubject}`;
   const headerInfo = `---------- Forwarded message ----------\nFrom: ${mail.source}\nDate: ${mail.createdAt}\nSubject: ${mail.subject}\n\n`;
+  const plainBody = (mail.text || '').trim();
+  const body = plainBody || (mail.html ? htmlToReadableText(mail.html) : '');
   return {
     fromName: '',
     toName: '',
     toMail: '',
     subject,
-    content: `${headerInfo}${mail.text || ''}`,
+    content: `${headerInfo}${body}`,
     isHtml: false,
     inReplyTo: '',
     references: '',
